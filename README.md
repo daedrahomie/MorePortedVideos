@@ -1,4 +1,4 @@
-# LiquidGlass-MPV 使用说明与快速教学
+# MorePortedVideos 使用说明与快速教学
 
 > **开发者与 AI 模型交接入口**：如需了解本项目底层定制 `libplacebo`（`POSTSUB`）与 `mpv` C 源码补丁、液态玻璃 GPU 渲染管线、Lua UI 全模块架构、签名/完整性排障与回归验证手册，请直接阅读分层工程文档 [docs/00-INDEX.md](docs/00-INDEX.md)。
 
@@ -9,7 +9,7 @@
 ## 一、启动与首次使用
 
 ### 直接使用（绿色便携包）
-直接解压项目根目录的 `LiquidGlass-MPV-Portable.zip`，进入解压出的 `LiquidGlass-MPV\` 文件夹，双击 `mpv.exe` 即可开箱即用：
+直接解压项目根目录的 `MorePortedVideos-Portable.zip`，进入解压出的 `MorePortedVideos\` 文件夹，双击 `mpv.exe` 即可开箱即用：
 - **零安装零侵入**：不修改注册表、不更改任何默认播放器，内置全部字体、液态玻璃着色器与独立高级设置窗口（`lg-settings.exe`）；
 - **干净初始状态**：压缩包不包含本机的播放历史、截图、缓存与个人高级设置，首次启动会自动建立运行所需目录；
 - **全便携数据**：所有配置、播放历史、进度记忆、截图与着色器缓存均保存在目录内的 `portable_config\` 下，换机直接拷走文件夹、不需要时直接删除文件夹即可彻底清理；
@@ -18,7 +18,7 @@
 ### 一键重新打包
 修改脚本、着色器或配置后，在项目根目录的 PowerShell 中运行以下命令即可重新生成绿色压缩包：
 ```powershell
-# 重新打包 -> 项目根目录的 LiquidGlass-MPV-Portable.zip
+# 重新打包 -> 项目根目录的 MorePortedVideos-Portable.zip
 powershell -ExecutionPolicy Bypass -File ".\installer\build-portable.ps1"
 ```
 打包只复制运行所需组件，自动排除 `portable_config\cache`、`screenshots`、播放历史与个人设置覆盖文件，并为 `watch_later\lg_ui_prefs.json` 写入默认 UI 偏好。
@@ -120,7 +120,7 @@ powershell -ExecutionPolicy Bypass -File ".\installer\build-portable.ps1"
 ## 五、目录结构速览
 
 ```text
-LiquidGlass-MPV\
+MorePortedVideos\
 ├── mpv.exe / mpv.com              # 主程序（保持未签名，内容同源码构建产物；避免本机自签名在其它电脑触发未知发布者警告）
 ├── yt-dlp.exe / yt-dlp-core.exe   # 网页直连解析启动器与核心（必须位于根目录）
 ├── d3dcompiler_43.dll             # 微软原签名 D3D 编译器（必须留在根目录）
