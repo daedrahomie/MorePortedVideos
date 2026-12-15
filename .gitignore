@@ -1,0 +1,13 @@
+# Runtime-generated state and per-user data; never commit these.
+/portable_config/cache/
+/portable_config/screenshots/
+/portable_config/watch_later/
+/portable_config/advanced_overrides.conf
+/lg_recent.json
+/lg_recent.json.bak
+
+# Local build/test artifacts
+/LiquidGlass-MPV-Portable.zip
+*.tmp
+Thumbs.db
+Desktop.ini

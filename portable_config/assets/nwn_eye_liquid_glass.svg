@@ -1,0 +1,303 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  LiquidGlass-MPV — Neverwinter Nights "Eye" emblem
+  Frosted glacial-sapphire liquid crystal, Apple iOS 26 Liquid Glass language.
+  Master viewBox 256x256, symmetric across x = 128.
+  Dual-diagonal specular rims match shaders/liquid_glass.glsl:
+    lightTL = (-0.622, -0.783)  crisp white #FFFFFF / #E2E8F0
+    lightBR = ( 0.622,  0.783)  aqua #5ED8F0 / #7ACAFF + violet #7C4DFF dispersion
+  No external URLs, fonts, scripts. Every filter region is clamped to 0..256.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1"
+     width="256" height="256" viewBox="0 0 256 256"
+     shape-rendering="geometricPrecision">
+  <title>Neverwinter Nights Eye — Liquid Glass</title>
+  <desc>Frosted sapphire crystal eye with spiked horns, three liquid-crystal tendrils, upper-tucked crystal iris and slit pupil.</desc>
+
+  <defs>
+    <!-- ================= Layer 0 : ambient aurora ================= -->
+    <radialGradient id="gGlowBlue" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0"    stop-color="#4AA8FF" stop-opacity="0.86"/>
+      <stop offset="0.42" stop-color="#4AA8FF" stop-opacity="0.30"/>
+      <stop offset="0.74" stop-color="#4AA8FF" stop-opacity="0.08"/>
+      <stop offset="1"    stop-color="#4AA8FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gGlowViolet" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0"    stop-color="#6B2ED6" stop-opacity="0.80"/>
+      <stop offset="0.46" stop-color="#6B2ED6" stop-opacity="0.26"/>
+      <stop offset="0.78" stop-color="#7C4DFF" stop-opacity="0.07"/>
+      <stop offset="1"    stop-color="#7C4DFF" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="fGlow" filterUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <feGaussianBlur stdDeviation="15"/>
+    </filter>
+
+    <!-- ================= Layer 1 : crystal body ================= -->
+    <linearGradient id="gFrame" gradientUnits="userSpaceOnUse" x1="34" y1="44" x2="222" y2="212">
+      <stop offset="0"    stop-color="#5C7FB4" stop-opacity="0.97"/>
+      <stop offset="0.14" stop-color="#2E4B7E" stop-opacity="0.97"/>
+      <stop offset="0.32" stop-color="#1C3D7A" stop-opacity="0.96"/>
+      <stop offset="0.50" stop-color="#16305E" stop-opacity="0.95"/>
+      <stop offset="0.66" stop-color="#0E1B36" stop-opacity="0.95"/>
+      <stop offset="0.84" stop-color="#1A1442" stop-opacity="0.95"/>
+      <stop offset="1"    stop-color="#2C1F63" stop-opacity="0.96"/>
+    </linearGradient>
+    <linearGradient id="gFrameSheen" gradientUnits="userSpaceOnUse" x1="42" y1="34" x2="196" y2="150">
+      <stop offset="0"    stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="0.22" stop-color="#E2E8F0" stop-opacity="0.44"/>
+      <stop offset="0.40" stop-color="#C6E6FF" stop-opacity="0.22"/>
+      <stop offset="0.62" stop-color="#7ACAFF" stop-opacity="0.10"/>
+      <stop offset="1"    stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- ================= Layer 2 : sclera ================= -->
+    <radialGradient id="gSclera" gradientUnits="userSpaceOnUse" cx="122" cy="96" r="88">
+      <stop offset="0"    stop-color="#E8F4FF" stop-opacity="0.92"/>
+      <stop offset="0.34" stop-color="#C6E6FF" stop-opacity="0.86"/>
+      <stop offset="0.58" stop-color="#7ACAFF" stop-opacity="0.80"/>
+      <stop offset="0.79" stop-color="#4AA8FF" stop-opacity="0.72"/>
+      <stop offset="1"    stop-color="#1A3564" stop-opacity="0.86"/>
+    </radialGradient>
+
+    <!-- ================= Layer 2 : crystal iris ================= -->
+    <radialGradient id="gIris" gradientUnits="userSpaceOnUse" cx="118" cy="90" r="46" fx="112" fy="86">
+      <stop offset="0"    stop-color="#CFF4FF"/>
+      <stop offset="0.20" stop-color="#5ED8F0"/>
+      <stop offset="0.44" stop-color="#4AA8FF"/>
+      <stop offset="0.72" stop-color="#1E4E96"/>
+      <stop offset="0.92" stop-color="#0E234A"/>
+      <stop offset="1"    stop-color="#0E234A"/>
+    </radialGradient>
+    <radialGradient id="gIrisRing" gradientUnits="userSpaceOnUse" cx="128" cy="101" r="28">
+      <stop offset="0.60" stop-color="#0E234A" stop-opacity="0"/>
+      <stop offset="0.88" stop-color="#0E234A" stop-opacity="0.55"/>
+      <stop offset="1"    stop-color="#0E234A" stop-opacity="0.95"/>
+    </radialGradient>
+
+    <!-- ================= Layer 3 : tendril gloss ================= -->
+    <linearGradient id="gStreak" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0"    stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="0.20" stop-color="#FFFFFF" stop-opacity="0.94"/>
+      <stop offset="0.56" stop-color="#E2E8F0" stop-opacity="0.62"/>
+      <stop offset="0.86" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="1"    stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- ================= Liquid-glass tendril nodes ================= -->
+    <linearGradient id="gTendril" gradientUnits="userSpaceOnUse" x1="120" y1="144" x2="136" y2="226">
+      <stop offset="0"    stop-color="#2E4B7E"/>
+      <stop offset="0.34" stop-color="#1C3D7A"/>
+      <stop offset="0.72" stop-color="#16305E"/>
+      <stop offset="1"    stop-color="#241A52"/>
+    </linearGradient>
+
+    <!-- ================= Geometry clips ================= -->
+    <clipPath id="frameClip">
+      <path d="M22,108 C33,104 46,91 54,80 C56.5,83.5 59,85.6 62,86 C63.5,84 64.5,58 74,46
+               C75.5,51 79,62 88,70 C99,66.5 113,60 128,60 C143,60 157,66.5 168,70
+               C177,62 180.5,51 182,46 C191.5,58 192.5,84 194,86 C196,85.8 199,82.5 202,80
+               C210,91 223,104 234,108 C223,112 213,122 204,128 C200.5,127.2 197,123.6 194,122
+               C189.5,127 183.5,137.5 180,146 C175,147.5 169,147 164,144 C161,158 157,172 158,194
+               C152.5,172 149.5,160 150,148 C146,145.5 140,145.2 136,150 C132,162 129.5,196 128,224
+               C126.5,196 124,162 120,150 C116,145.2 110,145.5 106,148 C106.5,160 103.5,172 98,194
+               C99,172 95,158 92,144 C87,147 81,147.5 76,146 C72.5,137.5 66.5,127 62,122
+               C59,123.6 55.5,127.2 52,128 C43,122 33,112 22,108 Z"/>
+    </clipPath>
+    <clipPath id="clipSclera">
+      <path d="M52,106 C78,116 106,134 128,134 C150,134 178,116 204,106
+               C178,86 154,76 128,76 C102,76 78,86 52,106 Z"/>
+    </clipPath>
+    <!-- top-left key light: y < 128 OR x < 140 -->
+    <clipPath id="clipRimTL">
+      <path d="M-40,-40 H296 V128 H140 V296 H-40 Z"/>
+    </clipPath>
+    <!-- bottom-right refracted glint: y > 128 AND x > 140 -->
+    <clipPath id="clipRimBR">
+      <path d="M140,128 H296 V296 H140 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- =====================================================================
+       LAYER 0 — Ambient aurora bloom (blur region clamped to the viewBox)
+       ===================================================================== -->
+  <g id="layer0-aurora-glow" filter="url(#fGlow)" opacity="0.66">
+    <circle cx="112" cy="94"  r="70" fill="url(#gGlowBlue)"/>
+    <circle cx="150" cy="150" r="58" fill="url(#gGlowViolet)"/>
+  </g>
+
+  <!-- =====================================================================
+       LAYER 1 — Outer spiked crystal eye + 3 liquid-crystal tendrils
+       ===================================================================== -->
+  <g id="layer1-crystal-frame">
+    <path id="nwn-eye-frame" fill="url(#gFrame)" fill-rule="nonzero"
+          d="M22,108 C33,104 46,91 54,80 C56.5,83.5 59,85.6 62,86 C63.5,84 64.5,58 74,46
+             C75.5,51 79,62 88,70 C99,66.5 113,60 128,60 C143,60 157,66.5 168,70
+             C177,62 180.5,51 182,46 C191.5,58 192.5,84 194,86 C196,85.8 199,82.5 202,80
+             C210,91 223,104 234,108 C223,112 213,122 204,128 C200.5,127.2 197,123.6 194,122
+             C189.5,127 183.5,137.5 180,146 C175,147.5 169,147 164,144 C161,158 157,172 158,194
+             C152.5,172 149.5,160 150,148 C146,145.5 140,145.2 136,150 C132,162 129.5,196 128,224
+             C126.5,196 124,162 120,150 C116,145.2 110,145.5 106,148 C106.5,160 103.5,172 98,194
+             C99,172 95,158 92,144 C87,147 81,147.5 76,146 C72.5,137.5 66.5,127 62,122
+             C59,123.6 55.5,127.2 52,128 C43,122 33,112 22,108 Z"/>
+    <path fill="url(#gFrameSheen)" fill-opacity="0.62"
+          d="M22,108 C33,104 46,91 54,80 C56.5,83.5 59,85.6 62,86 C63.5,84 64.5,58 74,46
+             C75.5,51 79,62 88,70 C99,66.5 113,60 128,60 C143,60 157,66.5 168,70
+             C177,62 180.5,51 182,46 C191.5,58 192.5,84 194,86 C196,85.8 199,82.5 202,80
+             C210,91 223,104 234,108 C223,112 213,122 204,128 C200.5,127.2 197,123.6 194,122
+             C189.5,127 183.5,137.5 180,146 C175,147.5 169,147 164,144 C161,158 157,172 158,194
+             C152.5,172 149.5,160 150,148 C146,145.5 140,145.2 136,150 C132,162 129.5,196 128,224
+             C126.5,196 124,162 120,150 C116,145.2 110,145.5 106,148 C106.5,160 103.5,172 98,194
+             C99,172 95,158 92,144 C87,147 81,147.5 76,146 C72.5,137.5 66.5,127 62,122
+             C59,123.6 55.5,127.2 52,128 C43,122 33,112 22,108 Z"/>
+    <!-- sculpted inner bevel: dark seat pushed inside the silhouette -->
+    <path fill="none" stroke="#050A16" stroke-width="7.5" stroke-opacity="0.58"
+          stroke-linejoin="round" clip-path="url(#frameClip)"
+          d="M22,108 C33,104 46,91 54,80 C56.5,83.5 59,85.6 62,86 C63.5,84 64.5,58 74,46
+             C75.5,51 79,62 88,70 C99,66.5 113,60 128,60 C143,60 157,66.5 168,70
+             C177,62 180.5,51 182,46 C191.5,58 192.5,84 194,86 C196,85.8 199,82.5 202,80
+             C210,91 223,104 234,108 C223,112 213,122 204,128 C200.5,127.2 197,123.6 194,122
+             C189.5,127 183.5,137.5 180,146 C175,147.5 169,147 164,144 C161,158 157,172 158,194
+             C152.5,172 149.5,160 150,148 C146,145.5 140,145.2 136,150 C132,162 129.5,196 128,224
+             C126.5,196 124,162 120,150 C116,145.2 110,145.5 106,148 C106.5,160 103.5,172 98,194
+             C99,172 95,158 92,144 C87,147 81,147.5 76,146 C72.5,137.5 66.5,127 62,122
+             C59,123.6 55.5,127.2 52,128 C43,122 33,112 22,108 Z"/>
+    <!-- cold silver lift just inside the bevel -->
+    <path fill="none" stroke="#8FA8CC" stroke-width="2.4" stroke-opacity="0.34"
+          stroke-linejoin="round" clip-path="url(#frameClip)"
+          d="M22,108 C33,104 46,91 54,80 C56.5,83.5 59,85.6 62,86 C63.5,84 64.5,58 74,46
+             C75.5,51 79,62 88,70 C99,66.5 113,60 128,60 C143,60 157,66.5 168,70
+             C177,62 180.5,51 182,46 C191.5,58 192.5,84 194,86 C196,85.8 199,82.5 202,80
+             C210,91 223,104 234,108 C223,112 213,122 204,128 C200.5,127.2 197,123.6 194,122
+             C189.5,127 183.5,137.5 180,146 C175,147.5 169,147 164,144 C161,158 157,172 158,194
+             C152.5,172 149.5,160 150,148 C146,145.5 140,145.2 136,150 C132,162 129.5,196 128,224
+             C126.5,196 124,162 120,150 C116,145.2 110,145.5 106,148 C106.5,160 103.5,172 98,194
+             C99,172 95,158 92,144 C87,147 81,147.5 76,146 C72.5,137.5 66.5,127 62,122
+             C59,123.6 55.5,127.2 52,128 C43,122 33,112 22,108 Z"/>
+  </g>
+
+  <!-- =====================================================================
+       LAYER 2 — Frosted luminous sclera (translucent: aurora reads through)
+       ===================================================================== -->
+  <g id="layer2-sclera">
+    <path fill="url(#gSclera)"
+          d="M52,106 C78,116 106,134 128,134 C150,134 178,116 204,106
+             C178,86 154,76 128,76 C102,76 78,86 52,106 Z"/>
+    <!-- upper eyelid cast shadow, feathering down into the sclera -->
+    <ellipse cx="128" cy="64" rx="84" ry="19" fill="#0A1A33" opacity="0.46"
+             clip-path="url(#clipSclera)"/>
+    <!-- lower lid sapphire bounce -->
+    <ellipse cx="128" cy="143" rx="68" ry="15" fill="#4AA8FF" opacity="0.30"
+             clip-path="url(#clipSclera)"/>
+    <!-- frosted silver sheen from the top-left key light -->
+    <ellipse cx="102" cy="94" rx="44" ry="21" fill="#E8F4FF" opacity="0.22"
+             clip-path="url(#clipSclera)"/>
+  </g>
+
+  <!-- =====================================================================
+       LAYER 2 — Fierce upper-tucked crystal iris, slit pupil, catchlights
+       Whole group is clipped to the sclera almond so the iris crown tucks
+       cleanly under the upper eyelid.
+       ===================================================================== -->
+  <g id="layer2-iris" clip-path="url(#clipSclera)">
+    <circle cx="128" cy="101" r="28" fill="url(#gIris)"/>
+    <circle cx="128" cy="101" r="28" fill="url(#gIrisRing)"/>
+
+    <!-- bottom-right internal caustic crescent (lightBR refraction bounce) -->
+    <path d="M150.83,108.42 C147.99,117.15 140.43,123.49 131.34,124.77
+             C138.35,119.75 144.66,114.45 147.02,107.18 Z"
+          fill="#7C4DFF" opacity="0.26"/>
+    <path d="M150.83,108.42 C147.99,117.15 140.43,123.49 131.34,124.77
+             C138.35,119.75 144.66,114.45 147.02,107.18 Z"
+          fill="#5ED8F0" opacity="0.74"/>
+
+    <!-- sleek mystical pointed diamond-almond slit pupil
+         sharp apexes (128,86)/(128,118) - convex cheeks peak at (120.5,102)/(135.5,102) -->
+    <path d="M128,86 C124.4,91 120.5,96.5 120.5,102 C120.5,107.5 124.4,113 128,118
+             C131.6,113 135.5,107.5 135.5,102 C135.5,96.5 131.6,91 128,86 Z"
+          fill="none" stroke="#7ACAFF" stroke-width="2.6" stroke-opacity="0.20"
+          stroke-linejoin="round"/>
+    <path d="M128,86 C124.4,91 120.5,96.5 120.5,102 C120.5,107.5 124.4,113 128,118
+             C131.6,113 135.5,107.5 135.5,102 C135.5,96.5 131.6,91 128,86 Z"
+          fill="#060B18"/>
+    <path d="M128,86 C124.4,91 120.5,96.5 120.5,102 C120.5,107.5 124.4,113 128,118
+             C131.6,113 135.5,107.5 135.5,102 C135.5,96.5 131.6,91 128,86 Z"
+          fill="none" stroke="#7ACAFF" stroke-width="0.9" stroke-opacity="0.90"
+          stroke-linejoin="round"/>
+
+    <!-- Apple Liquid Glass specular catchlight, upper-left of the iris -->
+    <path d="M108.69,98.29 C109.73,90.91 114.88,84.75 121.97,82.45
+             C117.57,88.09 113.48,92.97 112.65,98.84 Z"
+          fill="#E2E8F0" opacity="0.34"/>
+    <path d="M108.69,98.29 C109.73,90.91 114.88,84.75 121.97,82.45
+             C117.57,88.09 113.48,92.97 112.65,98.84 Z"
+          fill="#FFFFFF" opacity="0.92"/>
+    <!-- tiny opposite caustic dot -->
+    <circle cx="138" cy="113" r="3.4" fill="#5ED8F0" opacity="0.26"/>
+    <circle cx="138" cy="113" r="2.1" fill="#FFFFFF" opacity="0.78"/>
+  </g>
+
+  <!-- frosted inner lid rim -->
+  <path fill="none" stroke="#BEE4FF" stroke-width="1.3" stroke-opacity="0.55"
+        stroke-linejoin="round" clip-path="url(#frameClip)"
+        d="M52,106 C78,116 106,134 128,134 C150,134 178,116 204,106
+           C178,86 154,76 128,76 C102,76 78,86 52,106 Z"/>
+
+  <!-- =====================================================================
+       LAYER 3 — Sculpted bevel specular rims + tendril gloss streaks
+       ===================================================================== -->
+  <g id="layer3-specular">
+   <!-- Every specular stroke is nested under frameClip, which intersects with
+        the light-direction clips below: no highlight stroke can ever leak past
+        the outer crystal silhouette (kills the right-tendril double-tip ghost). -->
+   <g clip-path="url(#frameClip)">
+    <!-- prismatic chromatic dispersion on the bottom-right refracted edge -->
+    <path fill="none" stroke="#7C4DFF" stroke-width="3.2" stroke-opacity="0.24"
+          stroke-linejoin="round" clip-path="url(#clipRimBR)"
+          d="M22,108 C33,104 46,91 54,80 C56.5,83.5 59,85.6 62,86 C63.5,84 64.5,58 74,46
+             C75.5,51 79,62 88,70 C99,66.5 113,60 128,60 C143,60 157,66.5 168,70
+             C177,62 180.5,51 182,46 C191.5,58 192.5,84 194,86 C196,85.8 199,82.5 202,80
+             C210,91 223,104 234,108 C223,112 213,122 204,128 C200.5,127.2 197,123.6 194,122
+             C189.5,127 183.5,137.5 180,146 C175,147.5 169,147 164,144 C161,158 157,172 158,194
+             C152.5,172 149.5,160 150,148 C146,145.5 140,145.2 136,150 C132,162 129.5,196 128,224
+             C126.5,196 124,162 120,150 C116,145.2 110,145.5 106,148 C106.5,160 103.5,172 98,194
+             C99,172 95,158 92,144 C87,147 81,147.5 76,146 C72.5,137.5 66.5,127 62,122
+             C59,123.6 55.5,127.2 52,128 C43,122 33,112 22,108 Z"/>
+    <!-- aqua-sapphire refracted rim glint -->
+    <path fill="none" stroke="#5ED8F0" stroke-width="1.6" stroke-opacity="0.55"
+          stroke-linejoin="round" clip-path="url(#clipRimBR)"
+          d="M22,108 C33,104 46,91 54,80 C56.5,83.5 59,85.6 62,86 C63.5,84 64.5,58 74,46
+             C75.5,51 79,62 88,70 C99,66.5 113,60 128,60 C143,60 157,66.5 168,70
+             C177,62 180.5,51 182,46 C191.5,58 192.5,84 194,86 C196,85.8 199,82.5 202,80
+             C210,91 223,104 234,108 C223,112 213,122 204,128 C200.5,127.2 197,123.6 194,122
+             C189.5,127 183.5,137.5 180,146 C175,147.5 169,147 164,144 C161,158 157,172 158,194
+             C152.5,172 149.5,160 150,148 C146,145.5 140,145.2 136,150 C132,162 129.5,196 128,224
+             C126.5,196 124,162 120,150 C116,145.2 110,145.5 106,148 C106.5,160 103.5,172 98,194
+             C99,172 95,158 92,144 C87,147 81,147.5 76,146 C72.5,137.5 66.5,127 62,122
+             C59,123.6 55.5,127.2 52,128 C43,122 33,112 22,108 Z"/>
+    <!-- crisp luminous top-left key rim -->
+    <path fill="none" stroke="#FFFFFF" stroke-width="1.15" stroke-opacity="0.88"
+          stroke-linejoin="round" clip-path="url(#clipRimTL)"
+          d="M22,108 C33,104 46,91 54,80 C56.5,83.5 59,85.6 62,86 C63.5,84 64.5,58 74,46
+             C75.5,51 79,62 88,70 C99,66.5 113,60 128,60 C143,60 157,66.5 168,70
+             C177,62 180.5,51 182,46 C191.5,58 192.5,84 194,86 C196,85.8 199,82.5 202,80
+             C210,91 223,104 234,108 C223,112 213,122 204,128 C200.5,127.2 197,123.6 194,122
+             C189.5,127 183.5,137.5 180,146 C175,147.5 169,147 164,144 C161,158 157,172 158,194
+             C152.5,172 149.5,160 150,148 C146,145.5 140,145.2 136,150 C132,162 129.5,196 128,224
+             C126.5,196 124,162 120,150 C116,145.2 110,145.5 106,148 C106.5,160 103.5,172 98,194
+             C99,172 95,158 92,144 C87,147 81,147.5 76,146 C72.5,137.5 66.5,127 62,122
+             C59,123.6 55.5,127.2 52,128 C43,122 33,112 22,108 Z"/>
+
+   </g>
+
+    <!-- glossy vertical specular reflection streaks inside each tendril -->
+    <g clip-path="url(#frameClip)">
+      <rect x="153.4" y="150" width="3.4" height="40" rx="1.7" fill="url(#gStreak)"/>
+      <rect x="124.6" y="152" width="4.0" height="66" rx="2.0" fill="url(#gStreak)"/>
+      <rect x="97.4"  y="150" width="3.4" height="40" rx="1.7" fill="url(#gStreak)"/>
+      <!-- crystal droplet tips -->
+      <circle cx="156.4" cy="184" r="1.9" fill="#FFFFFF" opacity="0.68"/>
+      <circle cx="126.6" cy="212" r="2.4" fill="#FFFFFF" opacity="0.72"/>
+      <circle cx="97.8"  cy="184" r="1.9" fill="#FFFFFF" opacity="0.68"/>
+    </g>
+  </g>
+</svg>

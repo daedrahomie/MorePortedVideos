@@ -1,0 +1,1589 @@
+--[[
+    liquid_glass_ui / services / danmaku.lua
+
+    哔哩哔哩原生弹幕：拉 XML → 解析 → 独立 OSD 叠加层（ass-events）按 DWM VBlank
+    硬件 VSync 逐帧绘制，不再落盘 .ass、不再挂字幕轨。
+
+    数据源（公开接口，无需登录）：
+      主：https://api.bilibili.com/x/v1/dm/list.so?oid=<cid>
+      备：https://comment.bilibili.com/<cid>.xml
+      curl --compressed 负责 deflate 解压；cid 由 ytdlp 元数据或
+      https://api.bilibili.com/x/web-interface/view?bvid=<BV...> 提供。
+
+    纯函数（可单测）：
+      M.parse_xml(xml)            -> { {t,mode,size,color,text}, ... }
+      M.build_ass(items, opts, width, height[, cc_cues]) -> ass 文本（向后兼容）
+      M.measure(text, size)       -> 估算像素宽
+      M._create_clock()           -> 相位锁定虚拟播放时钟
+      M.layout_items(items, opts, width, height) -> 轨道分配 / 布局
+      M.render_frame_ass(layout, t_now)          -> 当前帧 ass-events 文本
+    副作用：
+      M.fetch(cid, cb[, opts])    -> 异步 curl；cb(xml|nil, err)
+      M.apply(items, opts, cb, cc_cues) / M.disable() /
+      M.cleanup() / M.set_cc_cues(cues) / M.set_cid(cid) /
+      M.set_perf_lite(flag) / M.status()
+      M.defaults()                -> M.DEFAULT 的副本（外部不可直接改 M.DEFAULT）
+      M.remove_ytdlp_xml_tracks() -> 移除 yt-dlp 塞进来的不可渲染 XML 弹幕轨
+
+    运行时：mpv Lua（Lua 5.1 / LuaJIT）——无 //、无位运算、无 goto。
+]]
+
+local mp = require("mp")
+local utils = require("mp.utils")
+
+local M = {}
+
+local CACHE_SUB = "lg_danmaku"
+local CURL_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+M.DEFAULT = {
+    enabled = false,
+    font_scale = 1.0,   -- 字号倍率（相对 sub-font-size）
+    opacity = 0.85,     -- 整体不透明度
+    speed = 1.0,        -- 滚动速度倍率（越大越快）
+    density = 1.6,      -- 同屏密度（0.3~1.6）：bilibili 默认最高密度，可在弹幕设置滑块调低
+    area = 0.65,        -- 弹幕占用画面高度比例（0.2~1.0）
+    ttl = 8.0,          -- 顶部/底部弹幕停留秒数
+    bold = false,
+    outline = 2.0,
+    max_items = 4000,   -- 单次最多渲染多少条（防止超长视频爆 libass）
+}
+
+local state = {
+    opts = nil,
+    items = nil,
+    ass_path = nil,      -- 旧版缓存 .ass 路径（兼容字段，新版恒为 nil）
+    track_id = nil,      -- 旧版弹幕字幕轨 id（兼容字段）
+    cid = nil,
+    url = nil,
+    prev_sid = nil,      -- 旧版字幕轨快照（兼容字段）
+    cc_cues = nil,       -- 独立 CC 字幕（网页字幕） cues，可选
+    enabled = false,
+    ov_danmaku = nil,    -- 独立 OSD 弹幕层（ass-events, z=0）
+    layout = nil,        -- M.layout_items 的产物
+    clock = nil,         -- M._create_clock() 虚拟播放时钟
+    perf_lite = false,
+    hi_res_active = false,
+    vsync_timer = nil,
+    last_vb = -1,
+    last_dwm_refresh = 0,
+    last_ass = nil,
+    hooks_registered = false,
+}
+
+local function copy(t)
+    local o = {}
+    for k, v in pairs(t or {}) do o[k] = v end
+    return o
+end
+
+--- 默认参数副本：外部改返回值不会污染 M.DEFAULT
+function M.defaults()
+    return copy(M.DEFAULT)
+end
+
+local function opts_now()
+    return state.opts or M.DEFAULT
+end
+
+-- ---------------------------------------------------------------- 纯函数
+
+--- 粗略估算文本像素宽：按 UTF-8 码点迭代；3+ 字节 1.0em，2 字节 0.6em，ASCII 0.55em
+function M.measure(text, size)
+    local w = 0
+    local s = tostring(text or "")
+    for ch in s:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        local n = #ch
+        if n >= 3 then
+            w = w + 1.0
+        elseif n == 2 then
+            w = w + 0.6
+        else
+            w = w + 0.55
+        end
+    end
+    return w * size
+end
+
+--- 码点 → UTF-8 字节串
+local function utf8_char(cp)
+    cp = math.floor(tonumber(cp) or 0)
+    if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) then
+        cp = 0xFFFD
+    end
+    if cp < 0x80 then
+        return string.char(cp)
+    elseif cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 64), 0x80 + (cp % 64))
+    elseif cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 4096),
+            0x80 + (math.floor(cp / 64) % 64), 0x80 + (cp % 64))
+    end
+    return string.char(0xF0 + math.floor(cp / 262144),
+        0x80 + (math.floor(cp / 4096) % 64),
+        0x80 + (math.floor(cp / 64) % 64), 0x80 + (cp % 64))
+end
+M._utf8_char = utf8_char
+
+local function xml_unescape(s)
+    s = tostring(s or "")
+    s = s:gsub("&#[xX](%x+);", function(h) return utf8_char(tonumber(h, 16)) end)
+    s = s:gsub("&#(%d+);", function(d) return utf8_char(tonumber(d, 10)) end)
+    s = s:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&quot;", '"'):gsub("&apos;", "'")
+    return (s:gsub("&amp;", "&"))
+end
+M._xml_unescape = xml_unescape
+
+local function split_commas(s)
+    local t = {}
+    for part in (tostring(s or "") .. ","):gmatch("([^,]*),") do
+        t[#t + 1] = part
+    end
+    return t
+end
+
+--- 解析哔哩哔哩 XML：<d p="t,mode,size,color,ts,pool,uid,rowid" ...>text</d>
+--- 属性顺序/引号风格都容错（p 不一定排第一）
+function M.parse_xml(xml)
+    local out = {}
+    if type(xml) ~= "string" then
+        return out
+    end
+    for attrs, text in xml:gmatch("<d%s+([^>]-)>([^<]*)</d>") do
+        local p = attrs:match('p%s*=%s*"([^"]*)"') or attrs:match("p%s*=%s*'([^']*)'")
+        if p then
+            local f = split_commas(p)
+            local t = tonumber(f[1])
+            if t then
+                out[#out + 1] = {
+                    t = t,
+                    mode = tonumber(f[2]) or 1,
+                    size = tonumber(f[3]) or 25,
+                    color = tonumber(f[4]) or 0xFFFFFF,
+                    text = xml_unescape(text),
+                }
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.t < b.t end)
+    return out
+end
+
+local function ass_time(sec)
+    sec = math.max(0, tonumber(sec) or 0)
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = math.floor(sec % 60)
+    local cs = math.floor((sec - math.floor(sec)) * 100 + 0.5)
+    if cs >= 100 then cs = 99 end
+    return string.format("%d:%02d:%02d.%02d", h, m, s, cs)
+end
+
+local function ass_escape(text)
+    local s = tostring(text or ""):gsub("\\", "\\\\"):gsub("{", "\\{"):gsub("}", "\\}")
+    s = s:gsub("\r", ""):gsub("\n", " ")
+    return s
+end
+
+--- CC 用：保留换行，转成 ASS 的 \N
+local function ass_cc_text(text)
+    local s = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+    s = s:gsub("\\", "\\\\"):gsub("{", "\\{"):gsub("}", "\\}")
+    s = s:gsub("\n", "\\N")
+    return s
+end
+
+--- CC 布局用：转义 ASS 特殊字符，同时保留真实换行与已有的 \N 换行
+local function ass_cc_escape(text)
+    local s = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+    if s == "" then return "" end
+    local out = {}
+    local pos = 1
+    local len = #s
+    local function push_seg(seg)
+        if seg ~= "" then out[#out + 1] = ass_escape(seg) end
+    end
+    while pos <= len do
+        local nl = s:find("\n", pos, true)
+        local bn = s:find("\\N", pos, true)
+        if nl and (not bn or nl < bn) then
+            push_seg(s:sub(pos, nl - 1))
+            out[#out + 1] = "\\N"
+            pos = nl + 1
+        elseif bn then
+            push_seg(s:sub(pos, bn - 1))
+            out[#out + 1] = "\\N"
+            pos = bn + 2
+        else
+            push_seg(s:sub(pos))
+            break
+        end
+    end
+    return table.concat(out)
+end
+
+local function ass_color(rgb)
+    local r = math.floor(rgb / 65536) % 256
+    local g = math.floor(rgb / 256) % 256
+    local b = rgb % 256
+    return string.format("&H%02X%02X%02X&", b, g, r)
+end
+
+--- 把弹幕列表转成完整 ASS。opts 见 M.DEFAULT；width/height 为 PlayRes 分辨率。
+--- cc_cues（可选）：{ { start=秒, stop=秒, text=文本 }, ... }，以独立 CC 样式渲染。
+--- 向后兼容：保留 Layer=0（滚动）/ Layer=1（固定）/ Layer=10（CC）布局。
+function M.build_ass(items, opts, width, height, cc_cues)
+    opts = copy(opts or M.DEFAULT)
+    local W = math.floor(tonumber(width) or 1920)
+    local H = math.floor(tonumber(height) or 1080)
+    if W <= 0 then W = 1920 end
+    if H <= 0 then H = 1080 end
+
+    local base = math.max(12, math.floor(H * 0.026))    -- 与 sub-font-size 视觉量级接近
+    local font = math.max(1, math.floor(base * (tonumber(opts.font_scale) or 1.0)))
+    local alpha = string.format("&H%02X&", math.floor(255 * (1 - (tonumber(opts.opacity) or 0.85))))
+    local outline = tonumber(opts.outline) or 2.0
+    local bold = opts.bold and -1 or 0
+    local speed = math.max(0.2, tonumber(opts.speed) or 1.0)
+    local ttl = math.max(2.0, tonumber(opts.ttl) or 8.0)
+    local area = math.max(0.2, math.min(1.0, tonumber(opts.area) or 0.65))
+    local density = math.max(0.3, math.min(1.6, tonumber(opts.density) or 1.6))
+
+    -- 行高不得小于字号；density 只缩放横向间距，不改变纵向行数（避免不同字号时纵向重叠）
+    local lane_h = math.max(font, math.floor(font * 1.28))
+    local lines = math.max(1, math.floor((H * area) / lane_h))
+    local gap = font * (1.2 / density)
+
+    -- 近匀速滚动：速度由 ttl/speed 决定，宽度只影响通过时间
+    local px_per_sec = math.max(80, (W / ttl) * speed)
+
+    -- 滚动轨占用：lane -> 该轨下一条可以进入的时刻（秒）
+    local scroll_busy = {}
+    local top_free, bot_free = {}, {}
+
+    local ev = {}
+    local head = {
+        "[Script Info]", "ScriptType: v4.00+",
+        string.format("PlayResX: %d", W), string.format("PlayResY: %d", H),
+        "WrapStyle: 2", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,"
+            .. " Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle,"
+            .. " Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        string.format("Style: DM,HarmonyOS Sans SC,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,%d,0,0,0,100,100,0,0,1,%.1f,0,7,0,0,0,1",
+            font, bold, outline),
+    }
+
+    local has_cc = type(cc_cues) == "table" and #cc_cues > 0
+    if has_cc then
+        local cc_font = math.max(24, math.floor(H * 0.038))
+        head[#head + 1] = string.format(
+            "Style: CC,HarmonyOS Sans SC,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.4,1.2,2,40,40,36,1",
+            cc_font)
+    end
+
+    head[#head + 1] = ""
+    head[#head + 1] = "[Events]"
+    head[#head + 1] = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+
+    local max_items = math.max(1, tonumber(opts.max_items) or 4000)
+    local count = 0
+    for _, d in ipairs(items or {}) do
+        if count >= max_items then break end
+        if type(d) == "table" then
+            local text = tostring(d.text or "")
+            if text ~= "" then
+                local mode = tonumber(d.mode) or 1
+                local size = math.max(10, math.floor(font * (tonumber(d.size) or 25) / 25.0))
+                local w = M.measure(text, size)
+                local color = ass_color(tonumber(d.color) or 0xFFFFFF)
+                local tag_head = string.format("{\\an7\\c%s\\alpha%s", color, alpha)
+                local t = tonumber(d.t) or 0
+                local ok = false
+
+                if mode == 1 or mode == 2 or mode == 3 or mode == 6 then
+                    local dur = math.max(3.0, math.min(14.0, (W + w) / px_per_sec))
+                    local lane
+                    for i = 0, lines - 1 do
+                        local busy = scroll_busy[i]
+                        if not busy or t >= busy then
+                            lane = i
+                            break
+                        end
+                    end
+                    if lane then
+                        local y = math.floor(lane * lane_h + font * 0.15)
+                        local x0, x1 = W, -w
+                        if mode == 6 then x0, x1 = -w, W end
+                        ev[#ev + 1] = string.format(
+                            "Dialogue: 0,%s,%s,DM,,0,0,0,,%s\\move(%d,%d,%d,%d)}%s",
+                            ass_time(t), ass_time(t + dur), tag_head,
+                            x0, y, x1, y, ass_escape(text))
+                        local v = (W + w) / dur
+                        if v < 1 then v = 1 end
+                        -- 尾巴让出 (gap) 后，下一条才可进入同一轨
+                        scroll_busy[lane] = t + (w + gap) / v
+                        ok = true
+                    end
+                elseif mode == 4 or mode == 5 then
+                    -- 顶部（5）/ 底部（4）固定弹幕
+                    local is_top = (mode == 5)
+                    local free = is_top and top_free or bot_free
+                    local lane
+                    for i = 0, lines - 1 do
+                        if (free[i] or 0) <= t then
+                            lane = i
+                            break
+                        end
+                    end
+                    if lane then
+                        local dur = math.max(2.0, ttl * 0.6)
+                        local y, an
+                        if is_top then
+                            y = math.floor(lane * lane_h + font * 0.15)
+                            an = "\\an8"
+                        else
+                            y = math.floor(H - size - lane * lane_h)
+                            an = "\\an2"
+                        end
+                        ev[#ev + 1] = string.format(
+                            "Dialogue: 1,%s,%s,DM,,0,0,0,,%s%s\\pos(%d,%d)}%s",
+                            ass_time(t), ass_time(t + dur), tag_head,
+                            an, math.floor(W / 2), y, ass_escape(text))
+                        free[lane] = t + dur
+                        ok = true
+                    end
+                end
+
+                if ok then count = count + 1 end
+            end
+        end
+    end
+
+    -- 独立 CC 字幕：Layer=10，样式 CC
+    if has_cc then
+        for _, c in ipairs(cc_cues) do
+            if type(c) == "table" then
+                local text = tostring(c.text or "")
+                if text ~= "" then
+                    local st = tonumber(c.start or c.t) or 0
+                    local sp = tonumber(c.stop or c["end"]) or (st + 3.0)
+                    if sp <= st then sp = st + 0.3 end
+                    ev[#ev + 1] = string.format("Dialogue: 10,%s,%s,CC,,0,0,0,,%s",
+                        ass_time(st), ass_time(sp), ass_cc_text(text))
+                end
+            end
+        end
+    end
+
+    return table.concat(head, "\n") .. "\n" .. table.concat(ev, "\n") .. "\n"
+end
+
+--- 相位锁定虚拟播放时钟：
+--- mpv 的 time-pos 每 20~42ms 才跳一次，直接拿它驱动逐帧动画会看到锯齿。
+--- 这里用墙钟按 speed 外推位置，再把 time-pos 的小误差平滑滤掉（>0.12s 判定为 seek 直接 snap）。
+function M._create_clock()
+    local clock = {
+        anchor_pos = 0,
+        anchor_wall = 0,
+        speed = 1.0,
+        playing = false,
+        frozen_pos = 0,
+    }
+
+    function clock:snap(pos, now)
+        self.anchor_pos = tonumber(pos) or 0
+        self.anchor_wall = tonumber(now) or 0
+        self.frozen_pos = self.anchor_pos
+    end
+
+    function clock:sync(pos, now)
+        pos = tonumber(pos) or 0
+        now = tonumber(now) or 0
+        if not self.playing then
+            self.anchor_pos = pos
+            self.anchor_wall = now
+            self.frozen_pos = pos
+            return
+        end
+        local est = self.anchor_pos + (now - self.anchor_wall) * self.speed
+        local err = pos - est
+        if math.abs(err) > 0.12 then
+            self:snap(pos, now)
+            return
+        end
+        local new_pos = est + err * 0.15
+        self.anchor_pos = new_pos
+        self.anchor_wall = now
+    end
+
+    function clock:set_speed(sp, now)
+        sp = tonumber(sp) or 1.0
+        if sp <= 0 then sp = 1.0 end
+        now = tonumber(now) or 0
+        if self.playing then
+            self.anchor_pos = self.anchor_pos + (now - self.anchor_wall) * self.speed
+            self.anchor_wall = now
+        end
+        self.speed = sp
+    end
+
+    function clock:set_playing(flag, now)
+        now = tonumber(now) or 0
+        flag = (flag == true)
+        if flag == self.playing then return end
+        if flag then
+            self.anchor_pos = self.frozen_pos
+            self.anchor_wall = now
+            self.playing = true
+        else
+            self.frozen_pos = self.anchor_pos + (now - self.anchor_wall) * self.speed
+            self.anchor_pos = self.frozen_pos
+            self.anchor_wall = now
+            self.playing = false
+        end
+    end
+
+    function clock:estimate(now, lead_sec)
+        now = tonumber(now) or 0
+        lead_sec = tonumber(lead_sec) or 0
+        if not self.playing then
+            return self.frozen_pos
+        end
+        return self.anchor_pos + (now - self.anchor_wall) * self.speed + lead_sec * self.speed
+    end
+
+    return clock
+end
+
+--- 一次性 O(N) 轨道分配 + 样式预拼接（滚动/固定/无纵向重叠复用 build_ass 的规则）。
+--- 返回 { W, H, font, opts, max_dur, entries, cc_entries, cc_max_dur }，entries 按 t0 升序。
+function M.layout_items(items, opts, width, height, cc_cues)
+    local copy_opts = copy(opts or M.DEFAULT)
+    opts = copy_opts
+    local W = math.floor(tonumber(width) or 1920)
+    local H = math.floor(tonumber(height) or 1080)
+    if W <= 0 then W = 1920 end
+    if H <= 0 then H = 1080 end
+
+    local base = math.max(12, math.floor(H * 0.026))
+    local font = math.max(1, math.floor(base * (tonumber(opts.font_scale) or 1.0)))
+    local alpha = string.format("&H%02X&", math.floor(255 * (1 - (tonumber(opts.opacity) or 0.85))))
+    local outline = tonumber(opts.outline) or 2.0
+    local bold = opts.bold and -1 or 0
+    local bold_flag = opts.bold and 1 or 0
+    local speed = math.max(0.2, tonumber(opts.speed) or 1.0)
+    local ttl = math.max(2.0, tonumber(opts.ttl) or 8.0)
+    local area = math.max(0.2, math.min(1.0, tonumber(opts.area) or 0.65))
+    local density = math.max(0.3, math.min(1.6, tonumber(opts.density) or 1.6))
+
+    local lane_h = math.max(font, math.floor(font * 1.28))
+    local lines = math.max(1, math.floor((H * area) / lane_h))
+    local gap = font * (1.2 / density)
+    local px_per_sec = math.max(80, (W / ttl) * speed)
+
+    local scroll_busy = {}
+    local top_free, bot_free = {}, {}
+    local entries = {}
+    local max_dur = 1.0
+
+    local max_items = math.max(1, tonumber(opts.max_items) or 4000)
+    local item_list = type(items) == "table" and items or {}
+    local total = #item_list
+    local sample = total > max_items
+    local iter = sample and max_items or total
+    local count = 0
+    for k = 1, iter do
+        local d
+        if sample then
+            d = item_list[math.floor((k - 1) * total / max_items) + 1]
+        else
+            d = item_list[k]
+        end
+        if type(d) == "table" then
+            local text = tostring(d.text or "")
+            if text ~= "" then
+                local mode = tonumber(d.mode) or 1
+                local size = math.max(10, math.floor(font * (tonumber(d.size) or 25) / 25.0))
+                local w = M.measure(text, size)
+                local color = ass_color(tonumber(d.color) or 0xFFFFFF)
+                local t = tonumber(d.t) or 0
+                local body = ass_escape(text)
+                local ok = false
+
+                if mode == 1 or mode == 2 or mode == 3 or mode == 6 then
+                    local dur = math.max(3.0, math.min(14.0, (W + w) / px_per_sec))
+                    local lane
+                    for i = 0, lines - 1 do
+                        local busy = scroll_busy[i]
+                        if not busy or t >= busy then
+                            lane = i
+                            break
+                        end
+                    end
+                    if lane then
+                        local t0 = t
+                        local t1 = t0 + dur
+                        local x0, x1 = W, -w
+                        if mode == 6 then x0, x1 = -w, W end
+                        local y = math.floor(lane * lane_h + font * 0.15)
+                        local prefix = string.format(
+                            "{\\an7\\fnHarmonyOS Sans SC\\fs%d\\b%d\\bord%.1f\\shad0\\1c%s\\3c&H000000&\\4a&HFF&\\1a%s\\3a%s",
+                            size, bold_flag, outline, color, alpha, alpha)
+                        entries[#entries + 1] = {
+                            t0 = t0, t1 = t1, dur = dur,
+                            x0 = x0, x1 = x1, y = y, scroll = true,
+                            prefix = prefix, body = body,
+                            text = text, size = size, color = color, mode = mode,
+                        }
+                        local v = (W + w) / dur
+                        if v < 1 then v = 1 end
+                        scroll_busy[lane] = t0 + (w + gap) / v
+                        if dur > max_dur then max_dur = dur end
+                        ok = true
+                    end
+                elseif mode == 4 or mode == 5 then
+                    local is_top = (mode == 5)
+                    local free = is_top and top_free or bot_free
+                    local lane
+                    for i = 0, lines - 1 do
+                        if (free[i] or 0) <= t then
+                            lane = i
+                            break
+                        end
+                    end
+                    if lane then
+                        local dur = math.max(2.0, ttl * 0.6)
+                        local t0 = t
+                        local t1 = t0 + dur
+                        local x = math.floor(W / 2)
+                        local y, an_num
+                        if is_top then
+                            y = math.floor(lane * lane_h + font * 0.15)
+                            an_num = 8
+                        else
+                            y = math.floor(H - size - lane * lane_h)
+                            an_num = 2
+                        end
+                        local line = string.format(
+                            "{\\an%d\\pos(%d,%d)\\fnHarmonyOS Sans SC\\fs%d\\b%d\\bord%.1f\\shad0\\1c%s\\3c&H000000&\\4a&HFF&\\1a%s\\3a%s}%s",
+                            an_num, x, y, size, bold_flag, outline, color, alpha, alpha, body)
+                        entries[#entries + 1] = {
+                            t0 = t0, t1 = t1, dur = dur,
+                            x = x, y = y, an = an_num, scroll = false,
+                            line = line, body = body,
+                            text = text, size = size, color = color, mode = mode,
+                        }
+                        free[lane] = t1
+                        if dur > max_dur then max_dur = dur end
+                        ok = true
+                    end
+                end
+
+                if ok then count = count + 1 end
+            end
+        end
+    end
+
+    table.sort(entries, function(a, b)
+        if a.t0 == b.t0 then
+            return (a.t1 or 0) < (b.t1 or 0)
+        end
+        return a.t0 < b.t0
+    end)
+
+    local cc_entries = {}
+    local cc_max_dur = 1.0
+    if type(cc_cues) == "table" and #cc_cues > 0 then
+        local cc_font = math.max(18, math.floor(H * 0.032))
+        local cc_y = math.floor(H * 0.88)
+        local cc_x = math.floor(W / 2)
+        local cc_prefix = string.format(
+            "{\\an2\\pos(%d,%d)\\fnHarmonyOS Sans SC\\fs%d\\b1\\bord2.2\\shad1.2\\1c&HFFFFFF&\\3c&H000000&\\4c&H80000000&}",
+            cc_x, cc_y, cc_font)
+        for _, c in ipairs(cc_cues) do
+            if type(c) == "table" then
+                local t0 = tonumber(c.t0 or c.start) or 0
+                local t1 = tonumber(c.t1 or c.stop) or 0
+                local text = tostring(c.text or "")
+                if text ~= "" and t1 > t0 then
+                    local dur = t1 - t0
+                    if dur > cc_max_dur then cc_max_dur = dur end
+                    cc_entries[#cc_entries + 1] = {
+                        t0 = t0, t1 = t1, text = text,
+                        line = cc_prefix .. ass_cc_escape(text),
+                    }
+                end
+            end
+        end
+        table.sort(cc_entries, function(a, b)
+            if a.t0 == b.t0 then return a.t1 < b.t1 end
+            return a.t0 < b.t0
+        end)
+    end
+
+    return {
+        W = W, H = H,
+        font = font,
+        opts = copy_opts,
+        max_dur = max_dur,
+        entries = entries,
+        cc_entries = cc_entries,
+        cc_max_dur = cc_max_dur,
+    }
+end
+
+--- 渲染 t_now 时刻的活动弹幕（ass-events 事件体，每行一条，无 Dialogue 前缀）。
+--- 滚动条用 %.2f 亚像素坐标；固定条直接发射预拼好的整行。
+function M.render_frame_ass(layout, t_now)
+    if type(layout) ~= "table" then
+        return ""
+    end
+    local entries = type(layout.entries) == "table" and layout.entries or {}
+    local cc_entries = type(layout.cc_entries) == "table" and layout.cc_entries or {}
+    local n = #entries
+    local cc_n = #cc_entries
+    if n == 0 and cc_n == 0 then
+        return ""
+    end
+    t_now = tonumber(t_now) or 0
+    local out = {}
+
+    if n > 0 then
+        local max_dur = tonumber(layout.max_dur) or 14
+        if max_dur < 0 then max_dur = 0 end
+        local win_start = t_now - max_dur - 0.1
+
+        -- 二分：第一个 t0 >= win_start 的条目
+        local lo, hi = 1, n
+        local idx = n + 1
+        while lo <= hi do
+            local mid = math.floor((lo + hi) / 2)
+            local e = entries[mid]
+            if (tonumber(e.t0) or 0) < win_start then
+                lo = mid + 1
+            else
+                idx = mid
+                hi = mid - 1
+            end
+        end
+
+        for i = idx, n do
+            local e = entries[i]
+            local t0 = tonumber(e.t0) or 0
+            if t0 > t_now then break end
+            local t1 = tonumber(e.t1) or (t0 + (tonumber(e.dur) or 0))
+            if t_now < t1 then
+                if e.scroll == true then
+                    local dur = tonumber(e.dur)
+                    if not dur or dur <= 0 then dur = t1 - t0 end
+                    if not dur or dur <= 0 then dur = 1e-6 end
+                    local prog = (t_now - t0) / dur
+                    local x = (tonumber(e.x0) or 0) + ((tonumber(e.x1) or 0) - (tonumber(e.x0) or 0)) * prog
+                    out[#out + 1] = string.format("%s\\pos(%.2f,%d)}%s", e.prefix, x, e.y, e.body)
+                else
+                    out[#out + 1] = e.line
+                end
+            end
+        end
+    end
+
+    if cc_n > 0 then
+        local cc_max_dur = tonumber(layout.cc_max_dur) or 0
+        if cc_max_dur < 0 then cc_max_dur = 0 end
+        local cc_win_start = t_now - cc_max_dur - 0.1
+        local lo, hi = 1, cc_n
+        local idx = cc_n + 1
+        while lo <= hi do
+            local mid = math.floor((lo + hi) / 2)
+            local e = cc_entries[mid]
+            if (tonumber(e.t0) or 0) < cc_win_start then
+                lo = mid + 1
+            else
+                idx = mid
+                hi = mid - 1
+            end
+        end
+        for i = idx, cc_n do
+            local e = cc_entries[i]
+            local t0 = tonumber(e.t0) or 0
+            if t0 > t_now then break end
+            local t1 = tonumber(e.t1) or 0
+            if t_now < t1 then
+                out[#out + 1] = e.line
+            end
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+-- ---------------------------------------------------------------- 运行时：OSD + DWM VSync
+
+--- 单调墙钟（秒）：mpv 内部时钟；纯测试回落 os.clock
+local function now_wall()
+    if type(mp) == "table" and type(mp.get_time) == "function" then
+        local ok, v = pcall(mp.get_time)
+        if ok and tonumber(v) then
+            return tonumber(v)
+        end
+    end
+    return os.clock()
+end
+
+local function prop_num(name, default)
+    if type(mp) == "table" and type(mp.get_property_number) == "function" then
+        local ok, v = pcall(mp.get_property_number, name, default)
+        if ok and tonumber(v) then
+            return tonumber(v)
+        end
+    end
+    return default
+end
+
+local function prop_native(name, default)
+    if type(mp) == "table" and type(mp.get_property_native) == "function" then
+        local ok, v = pcall(mp.get_property_native, name, default)
+        if ok then return v end
+    end
+    return default
+end
+
+local function read_playing()
+    if prop_native("pause", false) == true then return false end
+    if prop_native("paused-for-cache", false) == true then return false end
+    if prop_native("core-idle", false) == true then return false end
+    return true
+end
+
+-- ---- Win32 FFI（安全 pcall；无 FFI 环境回落纯脚本定时） ----
+
+local WIN32 = nil                      -- nil=未初始化 / false=不可用 / table=可用
+local DWM_STRUCT_SIZE = 292
+
+local function init_win32()
+    if WIN32 ~= nil then
+        return WIN32
+    end
+    local ok, api = pcall(function()
+        local ffi = require("ffi")
+        -- 精确匹配实测成功的 #pragma pack(1) 292 字节 DWM_TIMING_INFO 布局
+        pcall(ffi.cdef, [[
+#pragma pack(1)
+typedef struct {
+    unsigned int cbSize;
+    unsigned int rateRefresh_Num;
+    unsigned int rateRefresh_Den;
+    unsigned long long qpcRefreshPeriod;
+    unsigned int rateCompose_Num;
+    unsigned int rateCompose_Den;
+    unsigned long long qpcVBlank;
+    unsigned long long cRefresh;
+    unsigned int cDXRefresh;
+    unsigned long long qpcCompose;
+    unsigned long long cFrame;
+    unsigned int cDXPresent;
+    unsigned long long cRefreshFrame;
+    unsigned long long cFrameSubmitted;
+    unsigned int cDXPresentSubmitted;
+    unsigned long long cFrameConfirmed;
+    unsigned int cDXPresentConfirmed;
+    unsigned long long cRefreshConfirmed;
+    unsigned int cDXRefreshConfirmed;
+    unsigned long long cFramesLate;
+    unsigned int cFramesOutstanding;
+    unsigned long long cFrameDisplayed;
+    unsigned long long qpcFrameDisplayed;
+    unsigned long long cRefreshFrameDisplayed;
+    unsigned long long cFrameComplete;
+    unsigned long long qpcFrameComplete;
+    unsigned long long cFramePending;
+    unsigned long long qpcFramePending;
+    unsigned long long cFramesDisplayed;
+    unsigned long long cFramesComplete;
+    unsigned long long cFramesPending;
+    unsigned long long cFramesAvailable;
+    unsigned long long cFramesDropped;
+    unsigned long long cFramesMissed;
+    unsigned long long cRefreshNextDisplayed;
+    unsigned long long cRefreshNextPresented;
+    unsigned long long cRefreshesDisplayed;
+    unsigned long long cRefreshesPresented;
+    unsigned long long cRefreshStarted;
+    unsigned long long cPixelsReceived;
+    unsigned long long cPixelsDrawn;
+    unsigned long long cBuffersEmpty;
+} LG_DWM_TIMING_INFO_V2;
+#pragma pack()
+        ]])
+        pcall(ffi.cdef, [[
+            int32_t DwmGetCompositionTimingInfo(void *hmonitor, LG_DWM_TIMING_INFO_V2 *pTimingInfo);
+            int QueryPerformanceCounter(int64_t *lpPerformanceCount);
+            int QueryPerformanceFrequency(int64_t *lpFrequency);
+            unsigned int timeBeginPeriod(unsigned int uPeriod);
+            unsigned int timeEndPeriod(unsigned int uPeriod);
+        ]])
+
+        local ok_d, dwmapi = pcall(ffi.load, "dwmapi")
+        local ok_k, kernel32 = pcall(ffi.load, "kernel32")
+        local ok_w, winmm = pcall(ffi.load, "winmm")
+        if not (ok_d and ok_k and ok_w and dwmapi and kernel32 and winmm) then
+            error("win32 dll load failed")
+        end
+
+        local freq_buf = ffi.new("int64_t[1]")
+        freq_buf[0] = 0
+        if kernel32.QueryPerformanceFrequency(freq_buf) == 0 then
+            error("qpf failed")
+        end
+        local freq = tonumber(freq_buf[0])
+        if not freq or freq <= 0 then
+            error("qpf invalid")
+        end
+
+        local qpc_buf = ffi.new("int64_t[1]")
+        qpc_buf[0] = 0
+        if kernel32.QueryPerformanceCounter(qpc_buf) == 0 then
+            error("qpc failed")
+        end
+
+        local info = ffi.new("LG_DWM_TIMING_INFO_V2")
+        local size = tonumber(ffi.sizeof("LG_DWM_TIMING_INFO_V2"))
+        if size ~= DWM_STRUCT_SIZE then
+            error("dwm struct size mismatch: " .. tostring(size))
+        end
+
+        local function qpc()
+            qpc_buf[0] = 0
+            if kernel32.QueryPerformanceCounter(qpc_buf) == 0 then
+                return nil
+            end
+            return tonumber(qpc_buf[0])
+        end
+
+        local function dwm_get()
+            info.cbSize = size
+            return tonumber(dwmapi.DwmGetCompositionTimingInfo(nil, info))
+        end
+
+        return {
+            ffi = ffi,
+            freq = freq,
+            info = info,
+            size = size,
+            qpc = qpc,
+            dwm_get = dwm_get,
+            timeBeginPeriod = function(ms)
+                return tonumber(winmm.timeBeginPeriod(ms))
+            end,
+            timeEndPeriod = function(ms)
+                return tonumber(winmm.timeEndPeriod(ms))
+            end,
+            -- 缓存状态
+            has_info = false,
+            info_ok = false,
+            qpc_vblank = 0,
+            qpc_period = 0,
+            hz = 0,
+        }
+    end)
+    if ok and type(api) == "table" then
+        WIN32 = api
+    else
+        WIN32 = false
+    end
+    return WIN32
+end
+
+--- 节流（>=1.0s）刷新 DWM 合成时序；返回当前 DWM 时序是否有效
+local function win32_refresh(api, now)
+    if api.has_info and state.last_dwm_refresh ~= 0
+        and (now - state.last_dwm_refresh) < 1.0 then
+        return api.info_ok == true
+    end
+    state.last_dwm_refresh = now
+    api.has_info = true
+    local hr = api.dwm_get()
+    if hr == 0 then
+        local period = tonumber(api.info.qpcRefreshPeriod) or 0
+        local vblank = tonumber(api.info.qpcVBlank) or 0
+        if period > 0 and api.freq > 0 then
+            api.qpc_vblank = vblank
+            api.qpc_period = period
+            api.hz = api.freq / period
+            api.info_ok = true
+        else
+            api.info_ok = false
+        end
+    else
+        api.info_ok = false
+    end
+    return api.info_ok == true
+end
+
+--- DWM 之外的刷新率来源：display-fps / estimated-display-fps，默认 60
+local function display_hz()
+    local hz = prop_num("display-fps", 0)
+    if not hz or hz <= 0 then
+        hz = prop_num("estimated-display-fps", 0)
+    end
+    if not hz or hz <= 0 or hz ~= hz then
+        hz = 60
+    end
+    if hz < 24 then hz = 24 end
+    if hz > 360 then hz = 360 end
+    return hz
+end
+
+local function current_hz()
+    local api = init_win32()
+    if type(api) == "table" and win32_refresh(api, now_wall()) and api.hz and api.hz > 0 then
+        return api.hz
+    end
+    return display_hz()
+end
+
+--- 独立弹幕 OSD 层：ass-events, z=0（严格位于 main 的 ov_base z=1 之下）
+local function ensure_overlay()
+    if state.ov_danmaku then
+        return state.ov_danmaku
+    end
+    if type(mp) == "table" and type(mp.create_osd_overlay) == "function" then
+        local ok, ov = pcall(mp.create_osd_overlay, "ass-events")
+        if ok and ov then
+            pcall(function() ov.z = 0 end)
+            state.ov_danmaku = ov
+        end
+    end
+    return state.ov_danmaku
+end
+
+-- 模块加载时尝试创建一次（纯标准 Lua 测试环境里 mp.create_osd_overlay 不存在时自动跳过）
+pcall(ensure_overlay)
+
+--- 自适应画布：H 固定 1080，W 按 osd-dimensions 宽高比缩放，clamp 到 640~3840
+local function compute_canvas_res(dim)
+    local W, H = 1920, 1080
+    if type(dim) ~= "table" then
+        local d = prop_native("osd-dimensions", nil)
+        if type(d) == "table" then dim = d end
+    end
+    if type(dim) == "table" then
+        local ow = tonumber(dim.w) or 0
+        local oh = tonumber(dim.h) or 0
+        if ow > 0 and oh > 0 then
+            local w = math.floor(1080 * ow / oh + 0.5)
+            if w < 640 then w = 640 end
+            if w > 3840 then w = 3840 end
+            W = w
+        end
+    end
+    return W, H
+end
+
+--- 把一帧 ass-events 推给 OSD（内容/分辨率没变就不写，避免重复空串刷屏）
+local function render_at(t_now)
+    local layout = state.layout
+    if not layout then return end
+    local data = M.render_frame_ass(layout, t_now) or ""
+    local ov = ensure_overlay()
+    if not ov then
+        state.last_ass = data
+        return
+    end
+    local res_changed = (ov.res_x ~= layout.W) or (ov.res_y ~= layout.H)
+    if data == state.last_ass and not res_changed then
+        return
+    end
+    state.last_ass = data
+    pcall(function()
+        if res_changed then
+            ov.res_x = layout.W
+            ov.res_y = layout.H
+        end
+        ov.data = data
+        ov:update()
+    end)
+end
+
+local function start_hires()
+    if state.hi_res_active then return end
+    local api = init_win32()
+    if type(api) == "table" and api.timeBeginPeriod then
+        pcall(api.timeBeginPeriod, 1)
+    end
+    state.hi_res_active = true
+end
+
+local function stop_hires()
+    if not state.hi_res_active then return end
+    state.hi_res_active = false
+    local api = init_win32()
+    if type(api) == "table" and api.timeEndPeriod then
+        pcall(api.timeEndPeriod, 1)
+    end
+end
+
+local function stop_vsync_timer()
+    local t = state.vsync_timer
+    state.vsync_timer = nil
+    if t then
+        pcall(function() t:kill() end)
+    end
+end
+
+--- 每帧 VSync tick：锁 DWM VBlank 相位，提前 dt_lead 估计出下一帧应显示的弹幕位置
+local function vsync_tick()
+    if not state.enabled or state.layout == nil then return end
+    local now = now_wall()
+    local dt_lead = 0
+
+    local api = init_win32()
+    if type(api) == "table" and win32_refresh(api, now) then
+        local now_q = api.qpc()
+        if now_q then
+            local period = api.qpc_period
+            local vb = math.floor((now_q - api.qpc_vblank) / period)
+            if vb == state.last_vb then
+                return
+            end
+            local hz = api.hz or 60
+            -- perf_lite 且高刷屏（>75Hz）时隔帧渲染，省一半合成开销
+            if state.perf_lite and hz > 75 and (vb % 2 ~= 0) then
+                state.last_vb = vb
+                return
+            end
+            state.last_vb = vb
+            local period_sec = period / api.freq
+            dt_lead = ((vb + 1) * period + api.qpc_vblank - now_q) / api.freq
+            if dt_lead < 0 then dt_lead = 0 end
+            if dt_lead > period_sec then dt_lead = period_sec end
+        end
+    end
+
+    local c = state.clock
+    if not c then return end
+    local t_now = c:estimate(now, dt_lead)
+    render_at(t_now)
+end
+
+--- 定时器启停：仅在 enabled + 有布局 + 播放中运行；
+--- 其余情况停表并配对 timeEndPeriod(1)，但保留最后一帧冻结画面（0 CPU）。
+local function sync_timer_state()
+    local should_run = (state.enabled == true)
+        and (state.layout ~= nil)
+        and read_playing()
+
+    if should_run then
+        start_hires()
+        local api = init_win32()
+        local dwm_ok = false
+        if type(api) == "table" then
+            dwm_ok = win32_refresh(api, now_wall())
+        end
+        local interval
+        if dwm_ok then
+            interval = 0.002      -- 轮询 DWM VBlank
+        else
+            interval = 1.0 / display_hz()
+        end
+        if state.vsync_timer == nil then
+            if type(mp) == "table" and type(mp.add_periodic_timer) == "function" then
+                local ok, t = pcall(mp.add_periodic_timer, interval, vsync_tick)
+                if ok and t then state.vsync_timer = t end
+            end
+        else
+            local cur = state.vsync_timer.timeout
+            if cur == nil or math.abs(cur - interval) > 1e-6 then
+                state.vsync_timer.timeout = interval
+                pcall(function()
+                    state.vsync_timer:kill()
+                    state.vsync_timer:resume()
+                end)
+            end
+        end
+    else
+        stop_vsync_timer()
+        stop_hires()
+    end
+end
+
+--- 按当前画布重建布局并立即刷新 1 帧
+local function rebuild_layout()
+    local has_cc = type(state.cc_cues) == "table" and #state.cc_cues > 0
+    if state.opts == nil and state.items == nil and not has_cc and state.layout == nil then
+        return
+    end
+    local W, H = compute_canvas_res()
+    state.layout = M.layout_items(state.items or {}, state.opts or opts_now(), W, H, state.cc_cues)
+    state.last_vb = -1
+    state.last_ass = nil
+    local c = state.clock
+    local t_now
+    if c then
+        t_now = c:estimate(now_wall(), 0)
+    else
+        t_now = prop_num("time-pos", 0)
+    end
+    render_at(t_now)
+end
+
+--- seek / playback-restart：直接从 mpv time-pos 重新锁相并刷新 1 帧
+local function snap_from_mp()
+    local c = state.clock
+    if not c then return end
+    local now = now_wall()
+    local pos = prop_num("time-pos", 0)
+    c:snap(pos, now)
+    render_at(c:estimate(now, 0))
+end
+
+--- pause / paused-for-cache / core-idle 变化：同步 playing，启停表，刷新 1 帧（冻结/恢复）
+local function on_play_state_change()
+    if not state.enabled then return end
+    local c = state.clock
+    if not c then return end
+    local now = now_wall()
+    local playing = read_playing()
+    c:set_playing(playing, now)
+    sync_timer_state()
+    render_at(c:estimate(now, 0))
+end
+
+--- 惰性注册属性/事件回调（首次 apply 时只注册一次）
+local function register_hooks()
+    if state.hooks_registered then return end
+    state.hooks_registered = true
+
+    if type(mp) == "table" and type(mp.observe_property) == "function" then
+        pcall(mp.observe_property, "time-pos", "number", function(_, v)
+            if not state.enabled then return end
+            local pos = tonumber(v)
+            if not pos then return end
+            local c = state.clock
+            if not c then return end
+            local now = now_wall()
+            c:sync(pos, now)
+            -- 暂停中没有 VSync tick，由 time-pos 变化补一帧
+            if not read_playing() then
+                render_at(c:estimate(now, 0))
+            end
+        end)
+        pcall(mp.observe_property, "pause", "bool", function()
+            on_play_state_change()
+        end)
+        pcall(mp.observe_property, "paused-for-cache", "bool", function()
+            on_play_state_change()
+        end)
+        pcall(mp.observe_property, "core-idle", "bool", function()
+            on_play_state_change()
+        end)
+        pcall(mp.observe_property, "speed", "number", function(_, v)
+            if state.clock then
+                state.clock:set_speed(tonumber(v) or 1.0, now_wall())
+            end
+        end)
+        pcall(mp.observe_property, "osd-dimensions", "native", function(_, dim)
+            if not state.enabled then return end
+            local cur = state.layout
+            if not cur then return end
+            local nW = compute_canvas_res(dim)
+            if math.abs(nW - (tonumber(cur.W) or 0)) >= 4 then
+                rebuild_layout()
+            end
+        end)
+    end
+
+    if type(mp) == "table" and type(mp.register_event) == "function" then
+        pcall(mp.register_event, "seek", function()
+            if state.enabled then snap_from_mp() end
+        end)
+        pcall(mp.register_event, "playback-restart", function()
+            if state.enabled then snap_from_mp() end
+        end)
+    end
+end
+
+--- 清空 OSD 弹幕层（data="" 刷新后销毁，下次 apply 重建）
+local function clear_overlay()
+    local ov = state.ov_danmaku
+    state.last_ass = nil
+    if not ov then return end
+    pcall(function()
+        ov.data = ""
+        if type(ov.update) == "function" then ov:update() end
+    end)
+    pcall(function()
+        if type(ov.remove) == "function" then ov:remove() end
+    end)
+    state.ov_danmaku = nil
+end
+
+-- ---------------------------------------------------------------- 副作用
+
+local function legacy_cache_dir()
+    local dir
+    local ok, base = pcall(mp.command_native, { "expand-path", "~~/cache" })
+    if ok and type(base) == "string" and base ~= "" and not base:find("~~", 1, true) then
+        dir = base .. "\\" .. CACHE_SUB
+    else
+        dir = (os.getenv("TEMP") or ".") .. "\\" .. CACHE_SUB
+    end
+    return (dir:gsub("/", "\\"))
+end
+
+--- 清理旧版残留的 danmaku_*.ass 缓存文件（新版运行期不再写盘）
+local function cleanup_legacy_files()
+    if state.ass_path then
+        pcall(os.remove, state.ass_path)
+        state.ass_path = nil
+    end
+    local dir = legacy_cache_dir()
+    local ok, list = pcall(utils.readdir, dir)
+    if ok and type(list) == "table" then
+        for _, name in ipairs(list) do
+            if type(name) == "string" and name:lower():match("^danmaku_.*%.ass$") then
+                pcall(os.remove, dir .. "\\" .. name)
+            end
+        end
+    end
+end
+
+local function norm_path(p)
+    if type(p) ~= "string" then return "" end
+    return p:gsub("/", "\\"):lower()
+end
+
+--- 旧版兼容：清理旧版本挂过的弹幕字幕轨（按 id / 精确文件路径 / 精确标题），
+--- 不裸 sub-remove，不动 sub-visibility。
+local function remove_our_danmaku_tracks()
+    local tl = mp.get_property_native("track-list") or {}
+    local want = state.ass_path and norm_path(state.ass_path) or ""
+    for _, tr in ipairs(tl) do
+        if type(tr) == "table" and tr.type == "sub" then
+            local by_id = (state.track_id ~= nil and tr.id == state.track_id)
+            local by_path = (want ~= "" and norm_path(tr["external-filename"]) == want)
+            if by_id or by_path then
+                pcall(mp.commandv, "sub-remove", tostring(tr.id))
+            end
+        end
+    end
+    state.track_id = nil
+end
+
+--- 移除 yt-dlp 塞进来的不可渲染 B 站 XML 弹幕轨（绝不是我们自己的 ASS）
+function M.remove_ytdlp_xml_tracks()
+    local tl = mp.get_property_native("track-list") or {}
+    local our_path = state.ass_path and norm_path(state.ass_path) or ""
+    for _, tr in ipairs(tl) do
+        if type(tr) == "table" and tr.type == "sub" then
+            local fn = type(tr["external-filename"]) == "string" and tr["external-filename"] or ""
+            local is_ours = (our_path ~= "" and norm_path(fn) == our_path)
+                or (state.track_id ~= nil and tr.id == state.track_id)
+            if not is_ours then
+                local ext = tr.ext and tostring(tr.ext) or nil
+                local is_xml_ext = (ext ~= nil and ext:lower():find("%.xml") ~= nil)
+                    or (fn:lower():find("%.xml") ~= nil)
+                local codec = tostring(tr.codec or ""):lower()
+                local label = tostring(tr.title or tr.lang or ""):lower()
+                local is_ytdlp_dm = (codec == "unknown" and label:find("danmaku", 1, true) ~= nil)
+                local fn_l = fn:lower()
+                local title_l = tostring(tr.title or ""):lower()
+                local is_bili_dm = fn_l:find("comment.bilibili.com", 1, true) ~= nil
+                    or fn_l:find("bilibili", 1, true) ~= nil
+                    or fn_l:find("danmaku", 1, true) ~= nil
+                    or title_l:find("comment.bilibili.com", 1, true) ~= nil
+                    or title_l:find("bilibili", 1, true) ~= nil
+                    or title_l:find("danmaku", 1, true) ~= nil
+                if (is_xml_ext or is_ytdlp_dm) and is_bili_dm then
+                    pcall(mp.commandv, "sub-remove", tostring(tr.id))
+                end
+            end
+        end
+    end
+    return true
+end
+
+--- 有效弹幕 XML 判定（0 弹幕视频的 <i> 头 / <chatid> 也算成功）
+local function valid_danmaku_xml(out)
+    if type(out) ~= "string" or out == "" then
+        return false
+    end
+    return (out:find("<i[%s>]") ~= nil)
+        or (out:find("<chatid>", 1, true) ~= nil)
+        or (out:find("<d%s+p=") ~= nil)
+end
+
+local function build_fetch_args(url, opts)
+    local args = {
+        "curl", "-s", "--compressed", "--max-time", "12",
+        "--noproxy", "*", "-f",
+        "-A", CURL_UA,
+        "-H", "Referer: https://www.bilibili.com/",
+        "-H", "Origin: https://www.bilibili.com",
+    }
+    local stdin_data = nil
+    if opts and type(opts.cookie_header) == "string" and opts.cookie_header ~= "" then
+        local esc = opts.cookie_header:gsub("[\r\n]", "")
+        esc = esc:gsub("\\", "\\\\")
+        esc = esc:gsub('"', '\\"')
+        args[#args + 1] = "-K"
+        args[#args + 1] = "-"
+        stdin_data = 'header = "Cookie: ' .. esc .. '"\n'
+    end
+    args[#args + 1] = url
+    return args, stdin_data
+end
+
+--- 异步拉取弹幕 XML（curl --compressed 负责 deflate）；主接口失败自动回落一次
+function M.fetch(cid, cb, opts)
+    if cid == nil or tostring(cid) == "" then
+        if cb then cb(nil, "no-cid") end
+        return false
+    end
+    cid = tostring(cid)
+    local urls = {
+        "https://api.bilibili.com/x/v1/dm/list.so?oid=" .. cid,
+        "https://comment.bilibili.com/" .. cid .. ".xml",
+    }
+    local idx = 1
+    local finished = false
+    local cancelled = false
+    local handle = nil
+    local timer = nil
+
+    local function finish(xml, err)
+        if finished then return end
+        finished = true
+        if timer then
+            pcall(function() timer:kill() end)
+            timer = nil
+        end
+        if cb then cb(xml, err) end
+    end
+
+    local function abort_handle()
+        if handle ~= nil then
+            local h = handle
+            handle = nil
+            pcall(mp.abort_async_command, h)
+        end
+    end
+
+    local function try_next(last_err)
+        if finished or cancelled then return end
+        local url = urls[idx]
+        if not url then
+            finish(nil, last_err or "empty")
+            return
+        end
+        idx = idx + 1
+        local args, stdin_data = build_fetch_args(url, opts)
+        local cmd = {
+            name = "subprocess", playback_only = false,
+            capture_stdout = true, capture_stderr = true,
+            args = args,
+        }
+        if stdin_data ~= nil then
+            cmd.stdin_data = stdin_data
+        end
+        local ok, h = pcall(mp.command_native_async, cmd, function(success, res)
+            if finished or cancelled then return end
+            handle = nil
+            local out = (success and type(res) == "table") and tostring(res.stdout or "") or nil
+            if valid_danmaku_xml(out) then
+                finish(out, nil)
+            else
+                try_next((out and out ~= "") and "invalid" or "fetch-failed")
+            end
+        end)
+        if not ok or not h then
+            finish(nil, "spawn-failed")
+            return
+        end
+        if finished or cancelled then
+            pcall(mp.abort_async_command, h)
+            return
+        end
+        handle = h
+    end
+
+    if type(mp) == "table" and type(mp.add_timeout) == "function" then
+        local ok_t, t = pcall(mp.add_timeout, 25, function()
+            if finished or cancelled then return end
+            abort_handle()
+            finish(nil, "timeout")
+        end)
+        if ok_t and t then timer = t end
+    end
+
+    try_next()
+    if finished and timer then
+        pcall(function() timer:kill() end)
+        timer = nil
+    end
+    return function()
+        if finished or cancelled then return end
+        cancelled = true
+        finished = true
+        if timer then
+            pcall(function() timer:kill() end)
+            timer = nil
+        end
+        abort_handle()
+    end
+end
+
+--- 挂载弹幕：纯 OSD 叠加层 + DWM VSync 运行时（不再写 .ass / sub-add / sub-remove）
+function M.apply(items, opts, cb, cc_cues)
+    state.opts = copy(opts or opts_now())
+    if items then state.items = items end
+    if cc_cues ~= nil then
+        state.cc_cues = cc_cues
+    end
+    state.enabled = true
+    if state.opts then state.opts.enabled = true end
+
+    ensure_overlay()
+
+    -- 旧版（字幕轨）残留清理；不动其他字幕轨
+    cleanup_legacy_files()
+    pcall(M.remove_ytdlp_xml_tracks)
+
+    -- 初始化虚拟时钟与 playing 状态（播放倍率取 mpv speed，不是弹幕速度 opts.speed）
+    if not state.clock then
+        state.clock = M._create_clock()
+    end
+    local now = now_wall()
+    local pos = prop_num("time-pos", 0)
+    local playing = read_playing()
+    state.clock:set_playing(false, now)
+    state.clock:set_speed(prop_num("speed", 1.0), now)
+    state.clock:snap(pos, now)
+    state.clock:set_playing(playing, now)
+
+    state.last_vb = -1
+    state.last_dwm_refresh = 0
+    state.last_ass = nil
+
+    register_hooks()
+    rebuild_layout()
+    sync_timer_state()
+    if cb then cb(true) end
+    return true
+end
+
+--- 只存/清 CC cues（set_cc_cues(nil) 显式清除）
+function M.set_cc_cues(cues)
+    if cues == nil then
+        state.cc_cues = nil
+    elseif type(cues) == "table" then
+        state.cc_cues = cues
+    end
+    local has_cc = type(state.cc_cues) == "table" and #state.cc_cues > 0
+    if state.enabled or has_cc then
+        if not state.clock then
+            state.clock = M._create_clock()
+            local now = now_wall()
+            state.clock:snap(prop_num("time-pos", 0), now)
+            state.clock:set_speed(prop_num("speed", 1.0), now)
+            state.clock:set_playing(read_playing(), now)
+        end
+        if has_cc then
+            state.enabled = true
+            if state.opts then state.opts.enabled = true end
+        end
+        register_hooks()
+        rebuild_layout()
+        sync_timer_state()
+    elseif state.layout ~= nil then
+        rebuild_layout()
+        sync_timer_state()
+    end
+    return true
+end
+
+--- 性能档位：perf_lite 时高刷屏隔帧渲染
+function M.set_perf_lite(flag)
+    state.perf_lite = (flag == true)
+    return state.perf_lite
+end
+
+function M.disable()
+    state.enabled = false
+    stop_vsync_timer()
+    stop_hires()
+    clear_overlay()
+    cleanup_legacy_files()
+    pcall(remove_our_danmaku_tracks)
+    if state.prev_sid ~= nil then
+        pcall(mp.set_property_native, "sid", state.prev_sid == false and "no" or state.prev_sid)
+    end
+    state.ass_path = nil
+    state.items = nil
+    state.track_id = nil
+    state.prev_sid = nil
+    state.layout = nil
+    state.clock = nil
+    state.last_ass = nil
+    state.last_vb = -1
+    state.last_dwm_refresh = 0
+    if state.opts then
+        state.opts.enabled = false
+    end
+    return true
+end
+
+--- 退出/切源时清理：停表 + 释放 timeBeginPeriod(1) + 清空 OSD + 清残留 + 复位状态
+function M.cleanup()
+    state.enabled = false
+    stop_vsync_timer()
+    stop_hires()
+    clear_overlay()
+    cleanup_legacy_files()
+    pcall(remove_our_danmaku_tracks)
+    state.ass_path = nil
+    state.items = nil
+    state.prev_sid = nil
+    state.cid = nil
+    state.cc_cues = nil
+    state.track_id = nil
+    state.layout = nil
+    state.clock = nil
+    state.last_ass = nil
+    state.last_vb = -1
+    state.last_dwm_refresh = 0
+    if state.opts then
+        state.opts.enabled = false
+    end
+    return true
+end
+
+function M.status()
+    local api = init_win32()
+    local dwm_ok = false
+    if type(api) == "table" then
+        dwm_ok = win32_refresh(api, now_wall())
+    end
+    local hz = display_hz()
+    if dwm_ok and type(api) == "table" and api.hz and api.hz > 0 then
+        hz = api.hz
+    end
+    return {
+        enabled = (state.enabled == true),
+        count = state.items and #state.items or 0,
+        cc_count = (type(state.cc_cues) == "table") and #state.cc_cues or 0,
+        cid = state.cid,
+        path = state.ass_path,
+        track_id = state.track_id,
+        opts = opts_now(),
+        vsync = dwm_ok,
+        refresh_hz = hz,
+        mode = "osd-vsync",
+    }
+end
+
+function M.set_cid(cid)
+    state.cid = cid
+end
+
+return M
