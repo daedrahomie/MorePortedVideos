@@ -1,11 +1,11 @@
-# Build a clean, extract-and-run LiquidGlass-MPV portable archive.
-# Output: <project root>\LiquidGlass-MPV-Portable.zip
+# Build a clean, extract-and-run MorePortedVideos portable archive.
+# Output: <project root>\MorePortedVideos-Portable.zip
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
 $installerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $installerDir
-$outputPath = Join-Path $root 'LiquidGlass-MPV-Portable.zip'
+$outputPath = Join-Path $root 'MorePortedVideos-Portable.zip'
 
 $requiredFiles = @(
     'mpv.exe',
@@ -30,8 +30,8 @@ foreach ($rel in $requiredDirs) {
     }
 }
 
-$stageParent = Join-Path ([System.IO.Path]::GetTempPath()) ('LiquidGlass-MPV-build-' + [guid]::NewGuid().ToString('N'))
-$stageRoot = Join-Path $stageParent 'LiquidGlass-MPV'
+$stageParent = Join-Path ([System.IO.Path]::GetTempPath()) ('MorePortedVideos-build-' + [guid]::NewGuid().ToString('N'))
+$stageRoot = Join-Path $stageParent 'MorePortedVideos'
 
 try {
     New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
@@ -78,7 +78,7 @@ try {
     )
 
     # Portable archives must not carry download locks. Also refuse to ship
-    # self-signed LiquidGlass-MPV signatures or broken signatures: an
+    # legacy self-signed LiquidGlass-MPV signatures or broken signatures: an
     # untrusted signer turns into "unknown publisher" warnings on other PCs.
     Get-ChildItem -LiteralPath $stageRoot -Recurse -Force -File -ErrorAction SilentlyContinue |
         ForEach-Object {
@@ -105,7 +105,7 @@ try {
     # tar.exe (bsdtar, built into modern Windows) writes standard forward-slash ZIP entries.
     $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
     if ($tar) {
-        & $tar.Source -a -c -f $outputPath -C $stageParent 'LiquidGlass-MPV'
+        & $tar.Source -a -c -f $outputPath -C $stageParent 'MorePortedVideos'
         if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
     }
     else {

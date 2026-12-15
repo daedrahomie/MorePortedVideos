@@ -22,7 +22,7 @@
 - `portable_config/shaders/liquid_glass.glsl`（39,805 B）：7 Pass（OUTPUT + 6 段 POSTSUB），**92 个 //!PARAM**；`LG_FROST_MUL = 0.0` 目前停用磨砂扩散（只留折射/压花）。`backups/` 有 v3/v4/v5 回退件。
 - `portable_config/tools/`：`lg-dialog.exe`、`lg-settings.exe`、`lg-http-relay.exe`、`lg-bili-login.exe` + 对应 `.cs` 源码 + 公钥证书。`lg-settings.cs` 现为 7 分类（video/hdr/audio/subtitles/playback/network/interface）约 109 项设置，实际行为优先看源码。
 - `portable_config/watch_later/`：运行期个人数据。当前有 `lg_ui_prefs.json`、`lg_playlists.json`（1 专辑 1 项）、`lg_recent.json`（11 条）、`lg_bili_auth.dat`（DPAPI 密文）及 42 个 mpv 进度哈希文件。**含个人路径/登录态，不回显、不提交、测试时用 `--no-config`/临时目录隔离。**
-- `installer/build-portable.ps1`：打包生成根目录 `LiquidGlass-MPV-Portable.zip`（当前不存在），排除 cache/screenshots/watch_later/advanced_overrides，只写默认 UI 偏好。
+- `installer/build-portable.ps1`：打包生成根目录 `MorePortedVideos-Portable.zip`（当前不存在），排除 cache/screenshots/watch_later/advanced_overrides，只写默认 UI 偏好。
 - `portable_config/cache/`、`screenshots/` 目前为空；本轮没有启动完整 UI，因此没有 `lg_last_run.log`，排除运行时无日志可查。
 
 ## 3. 核心机制速记
@@ -65,7 +65,7 @@
 | 文档说 dashboard 工具页固定卡片等 | 抽屉已模块化到 drawer_modules.lua，每模块可拖到自定义或悬浮；默认页顺序不同 |
 | config-and-tools 称 Ctrl+q 直接 quit、未提 d/Shift+C | input.conf 是 `lg-quit`，且有 `d → lg-danmaku-toggle`、`Shift+C → lg-web-cc-menu` |
 | services.md 网页旧章节（android_vr 重试、yt-dlp 放 tools） | 源已移除 android_vr；yt-dlp.exe/core 在根目录；新增 PGC/VOD/live/CC/缓冲/QR 登录 |
-| 文档列出的 `LiquidGlass-MPV-Portable.zip` | 工作区当前不存在的构建产物；需要时跑 build-portable.ps1 生成（不修改源码） |
+| 文档列出的 `MorePortedVideos-Portable.zip` | 工作区当前不存在的构建产物；需要时跑 build-portable.ps1 生成（不修改源码） |
 | AGENTS 提到 `lg_syntax.lua`（25 文件） | 工作区找不到该文件；本轮改用 mpv.com loadfile 临时脚本做语法门 |
 | 文案中 `script-opts=ytdl_hook:try_ytdl_first=yes` | mpv.conf 现写 `ytdl_hook-try_ytdl_first=yes`（mpv 现行语法），不要机械改回冒号 |
 

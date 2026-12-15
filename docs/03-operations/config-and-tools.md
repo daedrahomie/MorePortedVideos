@@ -348,7 +348,7 @@ lg-settings.exe --config-dir <...\portable_config> --tab <tab>
 | `mpv-icon.ico` | 270,345 | 关联图标；同时被 `lg-settings.exe --icon` 复用 |
 | `updater.ps1` | 19,608 | 上游自动更新脚本，由 `installer\updater.bat` 调起（包装脚本会先切回项目根目录），优先 `pwsh`、否则 `powershell -NoProfile -NoLogo -ExecutionPolicy Bypass -File`。**注意：上游更新会覆盖定制 `mpv.exe`，本定制版不应执行 `updater.bat`**（重编流程见 [engine-patches.md](../01-architecture/engine-patches.md)） |
 | `updater.bat` | 上层包装脚本 | 上游更新脚本的启动入口，已随整理移入 `installer/`，负责切回项目根目录后调用同目录 `updater.ps1` |
-| `build-portable.ps1` | 本地打包脚本 | 复制运行必需文件，排除用户状态/缓存/截图/个人设置，生成项目根目录 `LiquidGlass-MPV-Portable.zip` |
+| `build-portable.ps1` | 本地打包脚本 | 复制运行必需文件，排除用户状态/缓存/截图/个人设置，生成项目根目录 `MorePortedVideos-Portable.zip` |
 
 根目录 `mpv-unregister.bat` / `mpv-register.bat` 是**本定制版包装层**，`installer/` 才是上游原件；修改注册行为时优先改包装层，保持 `installer/` 可随时用上游新版替换。
 
