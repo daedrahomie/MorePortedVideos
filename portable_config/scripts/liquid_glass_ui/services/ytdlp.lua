@@ -219,6 +219,21 @@ local BILI_QN_LABELS = {
 }
 M.BILI_QN_LABELS = BILI_QN_LABELS
 
+--- 哔哩哔哩 qn → yt-dlp 格式选择器（带分辨率/帧率/动态范围偏好）
+local BILI_QN_FORMATS = {
+    [127] = "bv*[height<=4320]+ba/b[height<=4320]/bv*+ba/b",
+    [126] = "bv*[height<=2160][dynamic_range^=DV]+ba/bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
+    [125] = "bv*[height<=2160][dynamic_range^=HDR]+ba/bv*[height<=2160][dynamic_range^=HLG]+ba/bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
+    [120] = "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
+    [116] = "bv*[height<=1080][fps>=50]+ba/b[height<=1080][fps>=50]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+    [112] = "bv*[height<=1080][fps<50]+ba/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+    [80]  = "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+    [64]  = "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+    [32]  = "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+    [16]  = "bv*[height<=360]+ba/b[height<=360]/bv*+ba/b",
+}
+M.BILI_QN_FORMATS = BILI_QN_FORMATS
+
 local DR_RANK = { DV = 4, HDR10 = 3, HLG = 2, HDR = 2, SDR = 1 }
 
 local function is_av01(f)
@@ -362,6 +377,10 @@ function M.format_for(spec)
                     spec.format_id, math.floor(h))
             end
             return spec.format_id .. "+ba/bv*+ba/b"
+        end
+        local qn = tonumber(spec.qn)
+        if qn ~= nil and BILI_QN_FORMATS[qn] ~= nil then
+            return BILI_QN_FORMATS[qn]
         end
         local h = tonumber(spec.height)
         if h and h > 0 then

@@ -93,6 +93,17 @@ end
 
 -- Views are loaded lazily on first frame / startup so all modules stay modular
 local views = {}
+-- 启动加载 / 分帧初始化统一挂载表（避免 Lua 5.1 主 chunk 顶层 local 超过 200 上限）
+local boot = {}
+-- 启动加载层必须尽早可用（首个有效帧就立绘），因此顶层轻量加载；
+-- on_load hook 仍在本文件顶层同步注册，绝不漏拦截命令行传入的本地文件或 URL。
+views.loading = (function()
+    local ok_loading, mod = pcall(require, "views.loading")
+    if ok_loading and type(mod) == "table" then
+        return mod
+    end
+    return nil
+end)()
 local function load_views()
     views.welcome      = require("views.welcome")
     views.topbar       = require("views.topbar")
@@ -114,16 +125,22 @@ local function load_views()
     if ok_wp and type(web_panel) == "table" then
         views.web_panel = web_panel
     end
+    if not views.loading then
+        local ok_l, mod = pcall(require, "views.loading")
+        if ok_l and type(mod) == "table" then
+            views.loading = mod
+        end
+    end
 end
 
-local drawer_modules_cache = nil
+boot.drawer_modules_cache = nil
 local function get_drawer_modules()
-    if drawer_modules_cache then
-        return drawer_modules_cache
+    if boot.drawer_modules_cache then
+        return boot.drawer_modules_cache
     end
     local ok, mod = pcall(require, "views.drawer_modules")
     if ok and type(mod) == "table" then
-        drawer_modules_cache = mod
+        boot.drawer_modules_cache = mod
         return mod
     end
     return nil
@@ -131,9 +148,9 @@ end
 
 -- Tiny 64x36 black virtual source so GPU OUTPUT shader renders full-window
 -- native-resolution fluid aurora with ~0% CPU cost when idle.
-local IDLE_AURORA_URI = "av://lavfi:color=c=black:s=64x36:r=60"
+boot.IDLE_AURORA_URI = "av://lavfi:color=c=black:s=64x36:r=60"
 
-local TAB_INDEX = {
+boot.TAB_INDEX = {
     playlist = 0,
     tracks   = 1,
     video    = 2,
@@ -177,6 +194,9 @@ anim:add("tt_x", 0, 420, 32)
 anim:add("tt_y", 0, 420, 32)
 anim:add("tt_w", 120, 420, 32)
 anim:add("tt_a", 0, 360, 30)
+-- Apple Liquid Glass startup loading layer springs
+anim:add("loading_alpha", 1.0, 220, 28)
+anim:add("loading_progress", 0.14, 110, 22)
 
 local state = {
     -- Window & layout
@@ -219,6 +239,10 @@ local state = {
     danmaku_opts = nil,
     danmaku_loading = false,
     bili_logged_in = false,  -- 启动时与登录成功后由 refresh_bili_login() 刷新
+    bili_vip = false,        -- 当前账号是否为已校验的大会员
+    bili_auth_state = "none", -- "none"|"pending"|"ok"|"invalid"|"net_error"
+    bili_has_cookie = false, -- 磁盘是否存在已保存 Cookie
+    pending_web_quality = nil, -- 登录前点击的大会员清晰度，登录校验成功后自动兑现
     bili_uname = nil,        -- 已登录 B 站用户名
     bili_vip_label = nil,    -- 大会员标识（若有）
     fullscreen = false,
@@ -385,6 +409,16 @@ local state = {
     hover_pill = { x = 0, y = 0, w = 0, h = 0, r = 0, a = 0 },
     play_btn = nil,
 
+    -- Startup loading overlay / staged boot
+    startup_loading = true,
+    startup_loading_fading = false,
+    startup_loading_alpha = 1.0,
+    startup_progress = 0.14,
+    startup_label = "正在初始化图形与界面…",
+    startup_started = mp.get_time(),
+    startup_boot_stage = 0,
+    startup_media_ready = false,
+
     anim = anim,
 }
 
@@ -404,23 +438,26 @@ local last_tick = mp.get_time()
 local start_time = last_tick
 local idle_loading = false
 local blank_down = nil -- tracks press on empty canvas for click-pause vs drag-window
-local last_click_pause_time = 0
-local last_hovered_id = nil
+boot.last_click_pause_time = 0
+boot.last_hovered_id = nil
 local last_hover_sfx_id = nil -- last clickable region the pointer entered (hover chirp)
 local last_drawer_open = false -- drawer open/close sound edge detector
 local last_base_data = nil
 local last_pop_data = nil
 local last_menu_data = nil
-local last_time_draw_sec = -1
-local last_time_draw_at = 0
-local last_cache_drawn = -1
-local last_fps_drawn = -1
-local last_aurora_at = 0
-local last_web_pulse_at = 0
-local was_sleeping = false
-local last_info_sample = 0
+boot.last_time_draw_sec = -1
+boot.last_time_draw_at = 0
+boot.last_cache_drawn = -1
+boot.last_fps_drawn = -1
+boot.last_aurora_at = 0
+boot.last_web_pulse_at = 0
+boot.was_sleeping = false
+boot.last_info_sample = 0
 local anim_timer = nil
 local high_rate_active = false
+boot.startup_media_seen = false    -- on_load 已识别到非极光媒体（本地/网页）
+boot.loading_shader_cleared = false -- 独占加载期只推一次空槽，之后 0 次 glsl-shader-opts 写入
+boot.last_startup_render_at = -1.0
 
 -- ------------------------------------------------------------------------------
 -- UI Performance Tier Engine
@@ -435,7 +472,7 @@ local PERF_TIERS = {
     balanced = { hz = 60,  shader_dt = 1 / 60, aurora_dt = 0.042, danmaku_lite = false },
     lite     = { hz = 30,  shader_dt = 1 / 30, aurora_dt = 0.066, danmaku_lite = true  },
 }
-local ENV_PERF = ((mp.get_opt("perf") or os.getenv("LG_PERF") or "")):lower()
+boot.ENV_PERF = ((mp.get_opt("perf") or os.getenv("LG_PERF") or "")):lower()
 local perf_tier = "high"
 local perf_cooldown_until = mp.get_time() + 8.0
 local perf_last_drops = nil
@@ -518,6 +555,9 @@ local function request_redraw()
 end
 
 local function touch_activity()
+    if boot.ensure_boot_ready_sync then
+        pcall(boot.ensure_boot_ready_sync)
+    end
     state.last_activity = mp.get_time()
     state.ui_visible = true
     dirty = true
@@ -530,13 +570,13 @@ end
 -- to mpv's normal media-title template as soon as real media loads.
 -- ------------------------------------------------------------------------------
 
-local TITLE_DEFAULT = mp.get_property("options/title") or "${?media-title:${media-title}}"
-local title_applied = nil
+boot.TITLE_DEFAULT = mp.get_property("options/title") or "${?media-title:${media-title}}"
+boot.title_applied = nil
 
 local function apply_window_title(idle_page)
-    local want = idle_page and "MPV" or TITLE_DEFAULT
-    if title_applied == want then return end
-    title_applied = want
+    local want = idle_page and "MPV" or boot.TITLE_DEFAULT
+    if boot.title_applied == want then return end
+    boot.title_applied = want
     -- `title` alone only stores the value; `options/title` is what actually
     -- repaints the OS window (measured: set_property("title") does not update it)
     local ok, err = pcall(mp.set_property, "options/title", want)
@@ -902,7 +942,7 @@ local function toggle_drawer(tab)
             state.drawer_open = false
         else
             local target = state.last_drawer_tab or state.drawer_tab or "playlist"
-            if TAB_INDEX[target] == nil then target = "playlist" end
+            if boot.TAB_INDEX[target] == nil then target = "playlist" end
             if target == "custom" and not custom_tab_available() then target = "playlist" end
             if state.drawer_tab ~= target then
                 set_pl_search_active(false)
@@ -910,21 +950,21 @@ local function toggle_drawer(tab)
             state.drawer_tab = target
             state.last_drawer_tab = target
             state.drawer_scroll = 0
-            anim:set("drawer_tab_x", TAB_INDEX[target])
+            anim:set("drawer_tab_x", boot.TAB_INDEX[target])
             state.drawer_open = true
         end
     elseif state.drawer_open and state.drawer_tab == tab then
         state.last_drawer_tab = state.drawer_tab
         state.drawer_open = false
     else
-        if TAB_INDEX[tab] ~= nil then
+        if boot.TAB_INDEX[tab] ~= nil then
             if state.drawer_tab ~= tab then
                 set_pl_search_active(false)
             end
             state.drawer_tab = tab
             state.last_drawer_tab = tab
             state.drawer_scroll = 0
-            anim:set("drawer_tab_x", TAB_INDEX[tab])
+            anim:set("drawer_tab_x", boot.TAB_INDEX[tab])
         end
         state.drawer_open = true
     end
@@ -950,7 +990,7 @@ end
 --   短链（b23.tv）用 curl -sIL 展开；YouTube 的 youtu.be 直接按 id 解析，不需要联网。
 -- ------------------------------------------------------------------------------
 
-local WEB_CAP = { danmaku = false, chapters = false, quality = false, login = false }
+boot.WEB_CAP = { danmaku = false, chapters = false, quality = false, login = false }
 
 --- 在线播放专属模态面板入口：关闭右键菜单/快捷键管理器等互斥层，挂上 state.web_panel。
 --- 不再写入 state.menu_open / menu_tree（那是右键 context_menu 的渲染路径）。
@@ -992,8 +1032,8 @@ end
 --   2) 并发启动两个中继互相抢端口，谁先绑上不确定。
 -- 因此：只保留一个 handle、一次只允许一次启动尝试、其余调用者排队等同一个结果，
 -- 进程一退出就释放 handle/端口，shutdown 时主动 abort。
-local RELAY_PORT = 10801
-local RELAY_PORT_MAX = 10810
+boot.RELAY_PORT = 10801
+boot.RELAY_PORT_MAX = 10810
 local relay_handle = nil       -- mp.command_native_async 返回的句柄（nil = 没有存活进程）
 local relay_port = nil         -- 已确认可用的端口
 local relay_starting = false   -- 是否正在启动（含端口递增重试阶段）
@@ -1061,7 +1101,7 @@ state._web_rt.parse_proxy = function(raw)
     end
     host = host:lower()
     if (host == "127.0.0.1" or host == "localhost")
-        and pnum >= RELAY_PORT and pnum <= RELAY_PORT_MAX then
+        and pnum >= boot.RELAY_PORT and pnum <= boot.RELAY_PORT_MAX then
         return nil          -- 自家的本地中转端口，不能当作上游代理
     end
     return host .. ":" .. tostring(pnum)
@@ -1135,9 +1175,9 @@ local function ensure_relay(cb)
         cb(nil)
     end
 
-    -- 端口被占（relay 退出码 2）时递增重试，最多到 RELAY_PORT_MAX
+    -- 端口被占（relay 退出码 2）时递增重试，最多到 boot.RELAY_PORT_MAX
     local function try_port(port)
-        if port > RELAY_PORT_MAX then
+        if port > boot.RELAY_PORT_MAX then
             fail("端口全被占用")
             return
         end
@@ -1197,15 +1237,15 @@ local function ensure_relay(cb)
         end)
     end
 
-    try_port(RELAY_PORT)
+    try_port(boot.RELAY_PORT)
 end
 
 local function web_refresh_caps()
     if not web_adapters then
         return
     end
-    WEB_CAP = web_adapters.capabilities(state.web_site, state.is_live == true)
-    state.web_caps = WEB_CAP
+    boot.WEB_CAP = web_adapters.capabilities(state.web_site, state.is_live == true)
+    state.web_caps = boot.WEB_CAP
 end
 
 -- ------------------------------------------------------------------------------
@@ -1225,21 +1265,57 @@ local bili_login                  -- forward declaration
 local ctx                         -- forward declaration
 
 -- 网页直连请求统一使用的 Chrome 131 UA（与 bili_live / web_subtitles / danmaku 保持一致）
-local WEB_CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+boot.WEB_CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 --- bili_auth 的登录态只在内存里有意义，统一从这里读写
 local function refresh_bili_login()
-    state.bili_logged_in =
-        (bili_auth and type(bili_auth.logged_in) == "function" and bili_auth.logged_in()) or false
-    if not state.bili_logged_in then
+    local auth_state = "none"
+    local has_cookie = false
+    local logged = false
+    local vip = false
+    local acct = nil
+    if bili_auth then
+        if type(bili_auth.auth_state) == "function" then
+            local ok_as, as_val = pcall(bili_auth.auth_state)
+            if ok_as and type(as_val) == "string" and as_val ~= "" then
+                auth_state = as_val
+            end
+        elseif type(bili_auth.has_stored_cookie) == "function" then
+            auth_state = bili_auth.has_stored_cookie() and "pending" or "none"
+        end
+        if type(bili_auth.has_stored_cookie) == "function" then
+            local ok_hc, hc = pcall(bili_auth.has_stored_cookie)
+            has_cookie = (ok_hc and hc == true)
+        end
+        if type(bili_auth.logged_in) == "function" then
+            local ok_li, li = pcall(bili_auth.logged_in)
+            logged = (ok_li and li == true)
+        end
+        if type(bili_auth.is_vip) == "function" then
+            local ok_iv, iv = pcall(bili_auth.is_vip)
+            vip = (ok_iv and iv == true)
+        end
+        if type(bili_auth.account_info) == "function" then
+            local ok_acct, a = pcall(bili_auth.account_info)
+            if ok_acct and type(a) == "table" then
+                acct = a
+            end
+        end
+    end
+    state.bili_auth_state = auth_state
+    state.bili_has_cookie = has_cookie
+    state.bili_logged_in = logged
+    state.bili_vip = (auth_state == "ok") and vip or false
+    if auth_state == "ok" and type(acct) == "table" then
+        state.bili_uname = acct.uname
+        state.bili_vip_label = acct.vip_label
+        if vip or acct.vip == true then
+            state.bili_vip = true
+        end
+    elseif auth_state == "invalid" or auth_state == "none" then
         state.bili_uname = nil
         state.bili_vip_label = nil
-    elseif bili_auth and type(bili_auth.account_info) == "function" then
-        local info = bili_auth.account_info()
-        if type(info) == "table" and info.uname and info.uname ~= "" then
-            state.bili_uname = info.uname
-            state.bili_vip_label = info.vip_label
-        end
+        state.bili_vip = false
     end
     return state.bili_logged_in
 end
@@ -1318,6 +1394,7 @@ local function reset_web_state(keep_quality)
     if not keep_quality then
         state.web_quality = nil
     end
+    state.pending_web_quality = nil
     if web_buffer and web_buffer.detach then
         pcall(web_buffer.detach)
     end
@@ -1451,7 +1528,7 @@ local function fetch_bili_pages(url, tok, cb)
     local args = {
         "curl", "-s", "--compressed", "--max-time", "10",
         "--noproxy", "*",
-        "-A", WEB_CHROME_UA,
+        "-A", boot.WEB_CHROME_UA,
         "-H", "Referer: https://www.bilibili.com/",
     }
     if type(cookie_header) == "string" and cookie_header ~= "" then
@@ -1584,7 +1661,76 @@ local function web_set_quality(spec)
             end
         end
     end
-    show_toast("sparkles", "清晰度", label)
+    show_toast("sparkles", "正在切换清晰度", label .. "…")
+end
+
+--- 从 res.qualities 中按 qn 查找清晰度条目
+state._web_rt.bili_find_quality = function(qualities, qn)
+    if qn == nil or type(qualities) ~= "table" then
+        return nil
+    end
+    for _, q in ipairs(qualities) do
+        if type(q) == "table"
+            and (q.qn == qn or tostring(q.qn) == tostring(qn)) then
+            return q
+        end
+    end
+    return nil
+end
+
+--- 请求档位对应的显示名（找不到时回落到 qn=<值>）
+state._web_rt.bili_quality_label_for = function(res, qn)
+    local q = state._web_rt.bili_find_quality(res and res.qualities, qn)
+    if type(q) == "table" and type(q.label) == "string" and q.label ~= "" then
+        return q.label
+    end
+    return "qn=" .. tostring(qn)
+end
+
+--- 解析成功后把真实播放画质回写 state.web_quality，保证菜单勾选永远等于实际画质
+state._web_rt.bili_sync_actual_quality = function(res)
+    if state.web_quality == nil or type(res) ~= "table" or res.qn == nil then
+        return
+    end
+    local actual = state._web_rt.bili_find_quality(res.qualities, res.qn)
+    if not actual then
+        actual = {
+            qn = res.qn,
+            height = res.height,
+            dr = res.dr,
+            label = res.quality_label,
+        }
+    end
+    state.web_quality = actual
+end
+
+--- 清晰度降级明确告知：依据登录态/会员态给出准确原因并弹 toast + warn
+state._web_rt.bili_notify_downgrade = function(res)
+    if type(res) ~= "table" or res.downgraded ~= true then
+        return
+    end
+    local req_entry = state._web_rt.bili_find_quality(res.qualities, res.requested_qn)
+    local req_lbl = state._web_rt.bili_quality_label_for(res, res.requested_qn)
+    local verified = (state.bili_auth_state == "ok" and state.bili_logged_in == true)
+    local needs_vip = type(req_entry) == "table" and req_entry.needs_vip == true
+    local needs_login = type(req_entry) == "table" and req_entry.needs_login == true
+    local req_qn_num = tonumber(type(req_entry) == "table" and req_entry.qn or res.requested_qn) or 0
+    local reason = "服务端未返回该档位"
+    if not verified then
+        if needs_vip or needs_login or req_qn_num >= 80 then
+            reason = "登录态未生效"
+        end
+    elseif state.bili_vip ~= true and (needs_vip or req_qn_num >= 112) then
+        reason = "当前账号非大会员"
+    end
+    show_toast("info", "清晰度已回落",
+        "未能获取 " .. req_lbl .. "（" .. reason .. "），已切至 "
+            .. tostring(res.quality_label or res.qn),
+        nil, 3.6)
+    msg.warn(string.format(
+        "[bili] 清晰度回落 req=%s(%s) actual=%s reason=%s auth_state=%s logged_in=%s vip=%s",
+        tostring(res.requested_qn), tostring(req_lbl), tostring(res.qn), reason,
+        tostring(state.bili_auth_state), tostring(state.bili_logged_in), tostring(state.bili_vip)))
 end
 
 local function web_quality_menu()
@@ -1644,11 +1790,26 @@ local function web_quality_menu()
             icon = "sparkles",
             checked = is_checked,
             action = function()
-                if state.web_site == "bilibili" and q.available == false and not state.bili_logged_in then
-                    show_toast("pin", "清晰度受限",
-                        string.format("%s 需要登录 B 站%s账号解锁",
-                            tostring(q.label or ""), q.needs_vip and "大会员" or ""), nil, 2.8)
-                    bili_login()
+                if state.web_site == "bilibili" and q.available == false then
+                    if not state.bili_logged_in then
+                        state.pending_web_quality = spec
+                        local q_label = tostring(q.label or "")
+                        if state.bili_auth_state == "invalid" then
+                            show_toast("pin", "清晰度受限",
+                                "B 站登录态已失效，请重新登录后解锁 " .. q_label, nil, 2.8)
+                        else
+                            show_toast("pin", "清晰度受限",
+                                string.format("需要登录 B 站%s账号解锁",
+                                    q.needs_vip and "大会员" or ""), nil, 2.8)
+                        end
+                        bili_login()
+                    elseif q.needs_vip and state.bili_auth_state == "ok" and not state.bili_vip then
+                        show_toast("info", "清晰度受限",
+                            "当前账号未开通 B 站大会员，无法切换 " .. tostring(q.label or ""),
+                            nil, 2.8)
+                    else
+                        web_set_quality(spec)
+                    end
                 else
                     web_set_quality(spec)
                 end
@@ -1723,7 +1884,6 @@ local function danmaku_enable(cb)
             if cb then cb(false) end
             return
         end
-        local cookie_header = bili_auth and bili_auth.cookie_header and bili_auth.cookie_header() or nil
         danmaku.fetch(cid, function(xml, err)
             if tok ~= web_token then
                 if cb then cb(false) end
@@ -1735,6 +1895,7 @@ local function danmaku_enable(cb)
                 if cb then cb(false) end
                 return
             end
+            -- fetch 现返回已解析 items 表；parse_xml 对 table 原样透传，兼容 XML 字符串
             local items = danmaku.parse_xml(xml)
             -- 必须是全新副本：之前直接引用 danmaku.DEFAULT，改一个字就会污染模块默认值
             state.danmaku_opts = state.danmaku_opts or (danmaku.defaults and danmaku.defaults() or {})
@@ -1755,7 +1916,12 @@ local function danmaku_enable(cb)
                 end
                 if cb then cb(state.danmaku_on) end
             end)
-        end, { cookie_header = cookie_header })
+        end, {
+            aid = state.web_meta and state.web_meta.aid,
+            duration = mp.get_property_number("duration")
+                or (state.web_meta and state.web_meta.duration),
+            cookie = bili_auth and bili_auth.cookie_header and bili_auth.cookie_header() or nil,
+        })
     end
 
     local url = tostring(state.web_url or "")
@@ -1805,7 +1971,7 @@ local function danmaku_enable(cb)
         capture_stdout = true, capture_stderr = true,
         args = { "curl", "-s", "--compressed", "--max-time", "10",
                  "--noproxy", "*",
-                 "-A", WEB_CHROME_UA,
+                 "-A", boot.WEB_CHROME_UA,
                  "-H", "Referer: https://www.bilibili.com/",
                  view_url },
     }, function(ok, res)
@@ -1927,9 +2093,9 @@ local function danmaku_settings_menu()
             0.5, 2.5, 0.1, function(v) return string.format("%.2f×", tonumber(v) or 1.0) end),
         slider_def("opacity", "不透明度", "调整弹幕整体不透明度，默认 85%，可调范围 20%–100%。",
             0.2, 1.0, 0.05, function(v) return string.format("%d%%", math.floor((tonumber(v) or 0.85) * 100 + 0.5)) end),
-        slider_def("speed", "滚动速度", "调整滚动弹幕的速度，默认 1.0x，数值越大移动越快。",
-            0.4, 2.5, 0.1, function(v) return string.format("%.1fx", tonumber(v) or 1.0) end),
-        slider_def("density", "同屏密度", "同屏弹幕疏密，0.3–1.6；bilibili 默认最高 1.6，可拖动滑块调低。",
+        slider_def("speed", "滚动速度", "桌面端标准滚动基准（12秒跨屏），数值越大越快",
+            0.5, 2.0, 0.1, function(v) return string.format("%.1fx", tonumber(v) or 1.0) end),
+        slider_def("density", "同屏密度", "桌面端多轨密度（默认 1.6 高密度，可向左调低减少同屏条数）",
             0.3, 1.6, 0.1, function(v) return string.format("%.1f", tonumber(v) or 1.6) end),
     }
     local function reset_settings()
@@ -2143,6 +2309,7 @@ local function bili_logout()
     invalidate_bili_caches()
     state.web_cc_tracks = nil
     state.web_cc_need_login = false
+    state.pending_web_quality = nil
     refresh_bili_login()
     dirty = true
     show_toast("info", "哔哩哔哩", "已退出登录")
@@ -2172,21 +2339,38 @@ bili_login = function()
                         tostring(info and info.mode or "?"),
                         tostring(uname or ""),
                         tostring(type(acct) == "table" and acct.vip == true)))
-                    show_toast("check", "登录成功",
-                        (uname and uname ~= "") and ("账号：" .. uname .. vip_txt) or "已保存登录态")
-                    if state.web_url and state.web_site == "bilibili" then
-                        -- 立即用新登录态重载当前视频/番剧/直播，解锁更高清晰度与完整版
-                        if state.is_live == true then
-                            web_keep_quality = false
-                            state._web_rt.reload_current(state.web_url)
-                        else
-                            web_keep_bili_pages = true
-                            web_keep_quality = false
-                            web_reopen_danmaku = (state.danmaku_on == true)
-                            state._web_rt.reload_current(state.web_url)
+                    local playing_bili_web = state.web_url and state.web_site == "bilibili"
+                        and state.is_live ~= true
+                    if playing_bili_web and state.pending_web_quality ~= nil then
+                        -- 兑现登录前点击的大会员清晰度，登录成功后自动切到目标画质
+                        state.web_quality = state.pending_web_quality
+                        state.pending_web_quality = nil
+                        web_keep_quality = true
+                        web_keep_bili_pages = true
+                        web_reopen_danmaku = (state.danmaku_on == true)
+                        state._web_rt.reload_current(state.web_url)
+                        show_toast("check", "登录成功",
+                            (uname and uname ~= "") and ("账号：" .. uname .. vip_txt) or "已保存登录态")
+                    else
+                        state.pending_web_quality = nil
+                        show_toast("check", "登录成功",
+                            (uname and uname ~= "") and ("账号：" .. uname .. vip_txt) or "已保存登录态")
+                        if state.web_url and state.web_site == "bilibili" then
+                            -- 立即用新登录态重载当前视频/番剧/直播，解锁更高清晰度与完整版
+                            if state.is_live == true then
+                                web_keep_quality = false
+                                state._web_rt.reload_current(state.web_url)
+                            else
+                                web_keep_bili_pages = true
+                                web_keep_quality = false
+                                web_reopen_danmaku = (state.danmaku_on == true)
+                                state._web_rt.reload_current(state.web_url)
+                            end
                         end
                     end
                 else
+                    state.pending_web_quality = nil
+                    refresh_bili_login()
                     local reason_txt = tostring(verr or "未登录或已过期")
                     msg.warn("[bili] 登录后校验未通过 reason=" .. reason_txt)
                     local detail = (verr == "curl-failed" or verr == "parse-failed")
@@ -2203,6 +2387,8 @@ bili_login = function()
             elseif r ~= "cancelled" then
                 msg.warn("[bili] 登录未完成 reason=" .. r)
                 show_toast("info", "登录未完成", r)
+            else
+                state.pending_web_quality = nil
             end
         end
     end)
@@ -2213,7 +2399,14 @@ local function bili_account_menu()
     if not bili_auth then
         return
     end
-    if not refresh_bili_login() then
+    refresh_bili_login()
+    if state.bili_auth_state == "invalid" then
+        show_toast("pin", "登录已失效",
+            "B 站登录态已失效，请重新扫码或粘贴 Cookie 登录", nil, 2.8)
+        bili_login()
+        return
+    end
+    if not state.bili_logged_in then
         bili_login()
         return
     end
@@ -2229,13 +2422,20 @@ local function bili_account_menu()
             type = "item", label = "刷新登录状态", icon = "reset",
             action = function()
                 show_toast("info", "哔哩哔哩", "正在校验登录状态…")
-                bili_auth.verify(function(logged, u, acct)
+                bili_auth.verify(function(logged, u, acct, verr)
                     refresh_bili_login()
                     if logged then
                         local vt = (type(acct) == "table" and acct.vip_label) and (" · " .. tostring(acct.vip_label)) or ""
                         show_toast("check", "登录有效", (u and u ~= "") and (u .. vt) or "登录态正常")
                     else
-                        show_toast("info", "登录已失效", "请重新扫码或粘贴 Cookie 登录")
+                        if state.bili_auth_state == "invalid" then
+                            invalidate_bili_caches()
+                            refresh_bili_login()
+                            show_toast("info", "登录已失效", "请重新扫码或粘贴 Cookie 登录")
+                        else
+                            show_toast("info", "登录校验失败",
+                                "网络异常或接口暂不可用，请稍后重试")
+                        end
                     end
                     dirty = true
                 end)
@@ -2253,11 +2453,13 @@ local function bili_account_menu()
     }
     open_web_menu(nodes, "哔哩哔哩账号")
     if not uname or uname == "" then
-        bili_auth.verify(function(logged)
-            if logged then
+        bili_auth.verify(function(logged, u, acct, verr)
+            refresh_bili_login()
+            if not logged and state.bili_auth_state == "invalid" then
+                invalidate_bili_caches()
                 refresh_bili_login()
-                dirty = true
             end
+            dirty = true
         end)
     end
 end
@@ -2304,16 +2506,16 @@ local function utf8_pop(s)
     return s:sub(1, i - 1)
 end
 
-local search_keys_bound = false
+boot.search_keys_bound = false
 set_pl_search_active = function(active)
     local want = (active == true)
-    if state.pl_search_active == want and search_keys_bound == want then
+    if state.pl_search_active == want and boot.search_keys_bound == want then
         return
     end
     state.pl_search_active = want
     if want then
-        if not search_keys_bound then
-            search_keys_bound = true
+        if not boot.search_keys_bound then
+            boot.search_keys_bound = true
             mp.add_forced_key_binding("ANY_UNICODE", "lg-pl-search-char", function(_, text)
                 if type(text) == "string" and text ~= "" and text:byte(1) >= 32 then
                     state.pl_search_query = (state.pl_search_query or "") .. text
@@ -2353,8 +2555,8 @@ set_pl_search_active = function(active)
             end)
         end
     else
-        if search_keys_bound then
-            search_keys_bound = false
+        if boot.search_keys_bound then
+            boot.search_keys_bound = false
             pcall(mp.remove_key_binding, "lg-pl-search-char")
             pcall(mp.remove_key_binding, "lg-pl-search-bs")
             pcall(mp.remove_key_binding, "lg-pl-search-enter")
@@ -2366,11 +2568,11 @@ set_pl_search_active = function(active)
     wake_anim_loop()
 end
 
-local pl_keys_bound = false
+boot.pl_keys_bound = false
 sync_playlist_keys = function()
     local want = (state.drawer_open == true and state.drawer_tab == "playlist")
-    if want == pl_keys_bound then return end
-    pl_keys_bound = want
+    if want == boot.pl_keys_bound then return end
+    boot.pl_keys_bound = want
     if want then
         mp.add_forced_key_binding("DEL", "lg-pl-del", function()
             if pm then pm:remove_selected() end
@@ -2478,7 +2680,7 @@ ctx = {
     bili_login           = bili_login,
     bili_logout          = bili_logout,
     bili_account_menu    = bili_account_menu,
-    web_caps             = function() return WEB_CAP end,
+    web_caps             = function() return boot.WEB_CAP end,
     sfx_toggle           = toggle_sfx_theme,
     set_sfx_volume       = set_sfx_volume,
     request_redraw       = request_redraw,
@@ -2514,14 +2716,14 @@ end
 -- would sit on flat black. Drive the stage with a tiny audio-synchronous
 -- showwaves graph whose pixels are hidden by u_idle=1; the [ao] half stays a
 -- plain asplit passthrough. Audio visualisation swaps this for showspectrum.
-local AUDIO_STAGE_VIZ = "showwaves=s=64x36:r=30:mode=cline:colors=black[vo]"
+boot.AUDIO_STAGE_VIZ = "showwaves=s=64x36:r=30:mode=cline:colors=black[vo]"
 local function audio_stage_graph_for(aid)
-    return string.format("[aid%s]asplit[ao][lgbg];[lgbg]%s", tostring(aid), AUDIO_STAGE_VIZ)
+    return string.format("[aid%s]asplit[ao][lgbg];[lgbg]%s", tostring(aid), boot.AUDIO_STAGE_VIZ)
 end
 
 local function is_audio_stage_graph(cur)
     return type(cur) == "string"
-        and cur:find(AUDIO_STAGE_VIZ, 1, true) ~= nil
+        and cur:find(boot.AUDIO_STAGE_VIZ, 1, true) ~= nil
         and cur:find("[lgbg]", 1, true) ~= nil
 end
 
@@ -2567,6 +2769,7 @@ local function enter_idle_aurora()
         return          -- 网页链接正在解析，别抢画面
     end
     if idle_loading then return end
+    boot.startup_media_seen = false
     local cur = mp.get_property("path")
     apply_window_title(true)
     if is_aurora_path(cur) then
@@ -2595,13 +2798,106 @@ local function enter_idle_aurora()
     thumbnails.hide()
     mp.set_property_bool("keepaspect", false)
     mp.set_property_bool("loop-file", true)
-    mp.commandv("loadfile", IDLE_AURORA_URI, "replace")
+    pcall(mp.set_property, "file-local-options/save-position-on-quit", "no")
+    mp.commandv("loadfile", boot.IDLE_AURORA_URI, "replace")
     anim:set("welcome_alpha", 1.0)
     audio_sync_context()
     dirty = true
 end
 
 ctx.enter_idle_aurora = enter_idle_aurora
+
+-- ------------------------------------------------------------------------------
+-- Startup Loading Screen: readiness, scene detection & cross-layer fade
+-- ------------------------------------------------------------------------------
+
+--- 是否存在外部媒体目标（本地文件 / 网页流 / 播放列表条目）；极光虚拟源不算
+boot.startup_has_external_media = function()
+    if boot.startup_media_seen then
+        return true
+    end
+    local p = mp.get_property("path")
+    if type(p) == "string" and p ~= "" then
+        return not is_aurora_path(p)
+    end
+    local pl = mp.get_property_native("playlist") or {}
+    for i = 1, #pl do
+        local fn = type(pl[i]) == "table" and pl[i].filename or nil
+        if type(fn) == "string" and fn ~= "" and not is_aurora_path(fn) then
+            return true
+        end
+    end
+    return false
+end
+
+--- 媒体 / 极光首帧就绪信号（vo-configured / video-params / audio-out-params / file-loaded）
+boot.mark_startup_media_ready = function(reason)
+    if not state.startup_loading or state.startup_loading_fading then
+        return
+    end
+    if state.startup_media_ready then
+        return
+    end
+    local p = mp.get_property("path")
+    local has_target = (type(p) == "string" and p ~= "")
+        or (mp.get_property_bool("idle-active") == false)
+    if not has_target then
+        return
+    end
+    state.startup_media_ready = true
+    dirty = true
+    msg.verbose("[boot] startup media ready (" .. tostring(reason) .. ")")
+end
+
+--- 开始跨层丝滑淡出（幂等）：进度补满 1.0，加载层透明度弹簧回落 0
+boot.begin_startup_fade = function()
+    if not state.startup_loading or state.startup_loading_fading then
+        return
+    end
+    state.startup_loading_fading = true
+    anim:set("loading_progress", 1.0)
+    anim:set("loading_alpha", 0.0)
+    dirty = true
+    wake_anim_loop()
+end
+
+--- 启动完成判定（就绪即淡出；空载等待 0.24s 防 1 帧闪烁；带安全超时兜底）
+boot.check_startup_ready = function(now)
+    if not state.startup_loading or state.startup_loading_fading then
+        return
+    end
+    local elapsed = (tonumber(now) or mp.get_time()) - (state.startup_started or 0)
+    if elapsed < 0 then
+        elapsed = 0
+    end
+    if state.web_pending then
+        if state.startup_label ~= "正在解析网络视频…" then
+            state.startup_label = "正在解析网络视频…"
+        end
+        return
+    end
+    local idle_now = mp.get_property_bool("idle-active")
+    local has_media = boot.startup_has_external_media()
+        and ((idle_now == false) or boot.startup_media_seen)
+    if state.startup_boot_stage >= 3 and state.startup_media_ready then
+        if has_media then
+            -- 直接播本地文件 / 网络视频：就绪立刻淡出，不等 0.24s
+            boot.begin_startup_fade()
+            return
+        elseif elapsed >= 0.24 then
+            boot.begin_startup_fade()
+            return
+        end
+    end
+    -- 安全超时兜底：绝不卡死在加载页
+    local limit = has_media and 3.5 or 2.2
+    if elapsed >= limit then
+        if boot.ensure_boot_stage then
+            boot.ensure_boot_stage(3)
+        end
+        boot.begin_startup_fade()
+    end
+end
 
 local function strip_aurora_from_playlist()
     local pl = mp.get_property_native("playlist") or {}
@@ -2747,6 +3043,18 @@ mp.observe_property("display-hidpi-scale", "number", function(_, v)
         state.scale = theme.calc_scale(state.w, state.h, state.dpi)
         dirty = true
         wake_anim_loop()
+    end
+end)
+
+mp.observe_property("vo-configured", "bool", function(_, v)
+    if v == true then
+        boot.mark_startup_media_ready("vo-configured")
+    end
+end)
+
+mp.observe_property("audio-out-params", "native", function(_, v)
+    if type(v) == "table" and next(v) ~= nil then
+        boot.mark_startup_media_ready("audio-out-params")
     end
 end)
 
@@ -2913,6 +3221,9 @@ mp.observe_property("idle-active", "bool", function(_, v)
                 end)
                 return
             end
+            if state.startup_loading and (state.startup_boot_stage or 0) < 3 then
+                return          -- 分帧启动尚未到 Slice 3，交由 boot.slice3 统一拉起极光
+            end
             enter_idle_aurora()
         end)
     end
@@ -2981,6 +3292,15 @@ mp.add_hook("on_load", 5, function(hook)
     end
     if is_aurora_path(raw) then
         return
+    end
+    -- 任何非极光媒体开始加载：立即同步补齐启动切片（CLI 文件 / 网页链接都适用），
+    -- 避免后续事件访问尚未初始化的视图或服务；空载极光此刻不会被误拉起。
+    boot.startup_media_seen = true
+    if state.startup_loading and not state.startup_loading_fading then
+        state.startup_label = "正在加载媒体…"
+    end
+    if boot.ensure_boot_ready_sync then
+        pcall(boot.ensure_boot_ready_sync)
     end
     if not web_adapters then
         return
@@ -3069,6 +3389,9 @@ mp.add_hook("on_load", 5, function(hook)
     local tok = web_token
     state.web_pending = true
     state.web_ended = false
+    if state.startup_loading and not state.startup_loading_fading then
+        state.startup_label = "正在解析网络视频…"
+    end
     hook:defer()
 
     local cont_done = false
@@ -3154,6 +3477,7 @@ mp.add_hook("on_load", 5, function(hook)
         state.danmaku_on = false
         if not keep_q then
             state.web_quality = nil
+            state.pending_web_quality = nil
         end
         if parsed.site == "bilibili" and parsed.kind == "video" then
             state.bili_is_bangumi = false
@@ -3212,7 +3536,7 @@ mp.add_hook("on_load", 5, function(hook)
                     pcall(mp.set_property, "file-local-options/resume-playback", "no")
                     pcall(mp.set_property, "file-local-options/http-proxy", "direct")
                     pcall(mp.set_property_native, "file-local-options/http-header-fields", {
-                        "User-Agent: " .. WEB_CHROME_UA,
+                        "User-Agent: " .. boot.WEB_CHROME_UA,
                         "Referer: " .. tostring(res.referer or "https://live.bilibili.com/"),
                         "Origin: https://live.bilibili.com",
                     })
@@ -3267,6 +3591,7 @@ mp.add_hook("on_load", 5, function(hook)
                     state.bili_page = tonumber(res.current_index) or 1
                     state.bili_pages_vid = "ss" .. tostring(res.season_id or "")
                     state.web_qualities = res.qualities
+                    state._web_rt.bili_sync_actual_quality(res)
                     state.web_url = "https://www.bilibili.com/bangumi/play/ep" .. tostring(res.ep_id)
                     state.web_meta = {
                         cid = res.cid,
@@ -3275,6 +3600,7 @@ mp.add_hook("on_load", 5, function(hook)
                         ep_id = res.ep_id,
                         season_id = res.season_id,
                         title = res.title,
+                        duration = res.duration,
                     }
                     state.is_live = false
                     web_refresh_caps()
@@ -3284,7 +3610,7 @@ mp.add_hook("on_load", 5, function(hook)
                     pcall(mp.set_property, "file-local-options/resume-playback", "no")
                     pcall(mp.set_property, "file-local-options/http-proxy", "direct")
                     pcall(mp.set_property_native, "file-local-options/http-header-fields", {
-                        "User-Agent: " .. WEB_CHROME_UA,
+                        "User-Agent: " .. boot.WEB_CHROME_UA,
                         "Referer: " .. tostring(res.referer or "https://www.bilibili.com/bangumi/play/"),
                         "Origin: https://www.bilibili.com",
                     })
@@ -3313,6 +3639,7 @@ mp.add_hook("on_load", 5, function(hook)
                     elseif #specs > 0 then
                         show_toast("sparkles", "哔哩哔哩影视", table.concat(specs, " · "))
                     end
+                    state._web_rt.bili_notify_downgrade(res)
 
                     mp.set_property("stream-open-filename", res.video_url)
                     msg.warn(string.format("[web] 哔哩哔哩影视就绪: %s (ep=%s, qn=%s, preview=%s, fmt=%s)",
@@ -3337,7 +3664,7 @@ mp.add_hook("on_load", 5, function(hook)
                 pcall(mp.set_property, "file-local-options/resume-playback", "no")
                 pcall(mp.set_property, "file-local-options/http-proxy", "direct")
                 pcall(mp.set_property_native, "file-local-options/http-header-fields", {
-                    "User-Agent: " .. WEB_CHROME_UA,
+                    "User-Agent: " .. boot.WEB_CHROME_UA,
                     "Referer: https://www.bilibili.com/",
                     "Origin: https://www.bilibili.com",
                 })
@@ -3395,11 +3722,13 @@ mp.add_hook("on_load", 5, function(hook)
                     state.bili_pages_vid = res.bvid or (res.aid and ("av" .. tostring(res.aid))) or parsed.id
                     state.bili_pages_loading = false
                     state.web_qualities = res.qualities
+                    state._web_rt.bili_sync_actual_quality(res)
                     state.web_meta = {
                         cid = res.cid,
                         aid = res.aid,
                         bvid = res.bvid,
                         title = res.title,
+                        duration = res.duration,
                     }
                     state.is_live = false
                     web_refresh_caps()
@@ -3408,7 +3737,7 @@ mp.add_hook("on_load", 5, function(hook)
                     pcall(mp.set_property, "file-local-options/resume-playback", "no")
                     pcall(mp.set_property, "file-local-options/http-proxy", "direct")
                     pcall(mp.set_property_native, "file-local-options/http-header-fields", {
-                        "User-Agent: " .. WEB_CHROME_UA,
+                        "User-Agent: " .. boot.WEB_CHROME_UA,
                         "Referer: " .. tostring(res.referer or "https://www.bilibili.com/"),
                         "Origin: https://www.bilibili.com",
                     })
@@ -3416,6 +3745,10 @@ mp.add_hook("on_load", 5, function(hook)
                     if type(res.pages) == "table" and #res.pages > 1 and type(res.part) == "string" and res.part ~= "" then
                         full_title = (full_title ~= "" and (full_title .. " · P" .. tostring(state.bili_page) .. " " .. res.part))
                             or ("P" .. tostring(state.bili_page) .. " " .. res.part)
+                    end
+                    if res.is_preview then
+                        full_title = "[试看] "
+                            .. (full_title ~= "" and full_title or tostring(res.bvid or res.title or "B 站视频"))
                     end
                     if full_title ~= "" then
                         pcall(mp.set_property, "file-local-options/force-media-title", full_title)
@@ -3429,9 +3762,13 @@ mp.add_hook("on_load", 5, function(hook)
                     if res.quality_label then specs[#specs + 1] = tostring(res.quality_label) end
                     if res.has_dolby_audio then specs[#specs + 1] = "杜比全景声" end
                     if res.has_hires_audio then specs[#specs + 1] = "Hi-Res" end
-                    if #specs > 0 then
+                    if res.is_preview then
+                        show_toast("info", "试看片段",
+                            "未登录或非大会员 · 登录 B 站大会员可看完整版与杜比视界/4K", nil, 3.2)
+                    elseif #specs > 0 then
                         show_toast("sparkles", "哔哩哔哩", table.concat(specs, " · "))
                     end
+                    state._web_rt.bili_notify_downgrade(res)
 
                     mp.set_property("stream-open-filename", res.video_url)
                     msg.warn(string.format("[web] 哔哩哔哩直连就绪: %s (qn=%s, fmt=%s)",
@@ -3574,10 +3911,21 @@ end)
 
 mp.register_event("file-loaded", function()
     local p = mp.get_property("path")
+    local is_aurora = is_aurora_path(p)
+    if not is_aurora then
+        boot.startup_media_seen = true
+        if state.startup_loading and not state.startup_loading_fading then
+            state.startup_label = "正在加载媒体…"
+        end
+    end
+    if boot.ensure_boot_ready_sync then
+        pcall(boot.ensure_boot_ready_sync)
+    end
+    boot.mark_startup_media_ready("file-loaded")
 
     bump_perf_cooldown("file-loaded")
     refresh_dpi_scale()
-    if is_aurora_path(p) then
+    if is_aurora then
         mp.set_property_bool("pause", false)
         return
     end
@@ -3711,10 +4059,10 @@ mp.observe_property("time-pos", "number", function(_, v)
             local sec = math.floor(nv)
             local now = mp.get_time()
             local dur = state.duration or 0
-            local px_moved = (dur > 0) and (math.abs(nv - (last_time_draw_sec or 0)) / dur * (state.w * 0.65)) or 0
-            if sec ~= math.floor(last_time_draw_sec) or (px_moved >= 1.5 and (now - last_time_draw_at) >= 0.12) then
-                last_time_draw_sec = nv
-                last_time_draw_at = now
+            local px_moved = (dur > 0) and (math.abs(nv - (boot.last_time_draw_sec or 0)) / dur * (state.w * 0.65)) or 0
+            if sec ~= math.floor(boot.last_time_draw_sec) or (px_moved >= 1.5 and (now - boot.last_time_draw_at) >= 0.12) then
+                boot.last_time_draw_sec = nv
+                boot.last_time_draw_at = now
                 dirty = true
             end
         end
@@ -3732,8 +4080,8 @@ mp.observe_property("demuxer-cache-time", "number", function(_, v)
     if state.has_media then
         local nv = v or 0
         state.cache_end = nv
-        if (state.ui_visible or state.drawer_open) and math.abs(nv - last_cache_drawn) >= 1.0 then
-            last_cache_drawn = nv
+        if (state.ui_visible or state.drawer_open) and math.abs(nv - boot.last_cache_drawn) >= 1.0 then
+            boot.last_cache_drawn = nv
             dirty = true
         end
     end
@@ -3769,7 +4117,10 @@ mp.observe_property("chapter-list", "native", function(_, v)
 end)
 mp.observe_property("playlist", "native", sync_playlist)
 mp.observe_property("track-list", "native", sync_tracks)
-mp.observe_property("video-params", "native", function()
+mp.observe_property("video-params", "native", function(_, v)
+    if type(v) == "table" and next(v) ~= nil then
+        boot.mark_startup_media_ready("video-params")
+    end
     sync_hdr()
     sync_video_rect()
     dirty = true
@@ -3797,8 +4148,8 @@ end)
 mp.observe_property("estimated-vf-fps", "number", function(_, v)
     local nv = v or 0
     state.estimated_fps = nv
-    if state.drawer_open and state.drawer_tab == "tools" and math.abs(nv - last_fps_drawn) >= 0.25 then
-        last_fps_drawn = nv
+    if state.drawer_open and state.drawer_tab == "tools" and math.abs(nv - boot.last_fps_drawn) >= 0.25 then
+        boot.last_fps_drawn = nv
         dirty = true
     end
 end)
@@ -3960,7 +4311,7 @@ do
 end
 
 local win_drag = nil -- { sx0, sy0, wx0, wy0, pending_restore, ratio_x, ratio_y, last_nx, last_ny, paused_aurora }
-local drag_phys_lbtn = false
+boot.drag_phys_lbtn = false
 
 local function end_smooth_window_drag()
     local d = win_drag
@@ -4007,6 +4358,19 @@ local function begin_smooth_window_drag(immediate)
     end
     wake_anim_loop()
     return true
+end
+
+-- 启动加载遮罩层也能拖动窗口：暴露现有平滑 Win32 拖窗启动逻辑
+ctx.begin_drag = function(mx, my)
+    if state.fullscreen then
+        return false
+    end
+    local started = begin_smooth_window_drag(false)
+    if not started then
+        pcall(mp.command, "begin-vo-dragging")
+        return true
+    end
+    return started
 end
 
 local function step_smooth_window_drag()
@@ -4134,7 +4498,7 @@ local function on_mbtn_left(tbl)
     if ev == "down" then
         touch_activity()
         state.mouse_down = true
-        drag_phys_lbtn = (win_ffi ~= nil) and win_ffi.lbutton_down() or false
+        boot.drag_phys_lbtn = (win_ffi ~= nil) and win_ffi.lbutton_down() or false
         win_drag = nil
         local r = hit:find(mx, my)
 
@@ -4218,7 +4582,7 @@ local function on_mbtn_left(tbl)
                     sync_playlist_keys()
                 elseif state.has_media then
                     actions:toggle_pause()
-                    last_click_pause_time = mp.get_time()
+                    boot.last_click_pause_time = mp.get_time()
                 end
                 dirty = true
             end
@@ -4240,7 +4604,7 @@ local function on_mbtn_dbl()
     end
     if state.has_media then
         -- Undo accidental single-click pause that preceded the double-click
-        if (mp.get_time() - last_click_pause_time) < 0.38 then
+        if (mp.get_time() - boot.last_click_pause_time) < 0.38 then
             mp.commandv("cycle", "pause")
         end
         actions:toggle_fullscreen()
@@ -4256,6 +4620,7 @@ mp.add_forced_key_binding("MBTN_LEFT_DBL", "lg-mbtn-dbl", on_mbtn_dbl)
 
 -- Script messages wired from input.conf
 mp.register_script_message("lg-context-menu", function()
+    if boot.ensure_boot_ready_sync then pcall(boot.ensure_boot_ready_sync) end
     if state.web_panel then
         -- 模态面板打开时右键只负责收起面板，不叠加右键 context_menu
         close_web_panel()
@@ -4340,6 +4705,7 @@ mp.register_script_message("lg-toggle-drawer", function(tab)
 end)
 
 mp.register_script_message("lg-escape", function()
+    if boot.ensure_boot_ready_sync then pcall(boot.ensure_boot_ready_sync) end
     if state.shortcut_manager_open then
         state.shortcut_manager_open = false
         if keybind and type(keybind.end_capture) == "function" then
@@ -4543,10 +4909,10 @@ mp.register_script_message("lg-debug-set", function(key, val)
         request_redraw()
     elseif key == "drawer" then
         state.drawer_open = (val ~= "off" and val ~= "false" and val ~= "0")
-        if TAB_INDEX[val] ~= nil then
+        if boot.TAB_INDEX[val] ~= nil then
             state.drawer_tab = val
             state.last_drawer_tab = val
-            anim:snap("drawer_tab_x", TAB_INDEX[val])
+            anim:snap("drawer_tab_x", boot.TAB_INDEX[val])
         end
         anim:snap("drawer_slide", state.drawer_open and 1.0 or 0.0)
         if state.drawer_open and state.drawer_tab == "audio" and val == "audio" then
@@ -4718,7 +5084,7 @@ local function update_animation_targets(now)
     anim:set("dock_y", show_chrome)
     anim:set("top_y", show_chrome)
     anim:set("drawer_slide", state.drawer_open and 1.0 or 0.0)
-    anim:set("drawer_tab_x", TAB_INDEX[state.drawer_tab] or 0)
+    anim:set("drawer_tab_x", boot.TAB_INDEX[state.drawer_tab] or 0)
     anim:set("menu_alpha", state.menu_open and 1.0 or 0.0)
     local welcome_target = ((state.idle and not state.has_media)
         or (state.has_media and state.is_audio_only and not state.audio_viz)) and 1.0 or 0.0
@@ -4823,10 +5189,10 @@ local function update_animation_targets(now)
             anim:set("hv_r", p.r or math.min(p.w, p.h) * 0.5)
         end
         anim:set("hv_a", 1.0)
-        last_hovered_id = hovered.id
+        boot.last_hovered_id = hovered.id
     else
         anim:set("hv_a", 0.0)
-        last_hovered_id = nil
+        boot.last_hovered_id = nil
     end
 
     -- Hero convex glass play/pause button springs
@@ -4853,46 +5219,84 @@ local function render_frame(now)
     local ass_pop  = ass_draw.new()
     local ass_menu = ass_draw.new()
 
-    if state.shortcut_manager_open and views.shortcut_manager and views.shortcut_manager.render then
-        -- Modal shortcut manager owns the overlay exclusively: hide the other
-        -- UI layers so the glass card sits on the dimmed video/aurora without
-        -- background widgets showing through the list.
-        views.shortcut_manager.render(ass_menu, hit, state, actions, ctx)
-    elseif state.web_panel and views.web_panel and views.web_panel.render then
-        -- 在线播放模态面板（弹幕设置滑块 / 清晰度 / 章节 / CC / 账号）独占 overlay，
-        -- 不再借用右键 context_menu 渲染，因此左键打开时不会出现右键菜单样式。
-        views.web_panel.render(ass_menu, hit, state, actions, ctx)
-    elseif not state.shortcut_manager_open and not state.web_panel then
-        -- Layer 1 (Base, z=1): Welcome/Stage -> Topbar -> Dock
-        if views.welcome then views.welcome.render(ass_base, hit, state, actions, ctx) end
-        if views.topbar  then views.topbar.render(ass_base, hit, state, actions, ctx) end
-        if views.dock    then views.dock.render(ass_base, hit, state, actions, ctx) end
+    local startup_exclusive = state.startup_loading and not state.startup_loading_fading
+    local startup_fading = state.startup_loading and state.startup_loading_fading
 
-        -- Layer 2 (Popovers, z=2): Drawer -> Toast
-        if views.drawer  then views.drawer.render(ass_pop, hit, state, actions, ctx) end
-        if views.toast   then views.toast.render(ass_pop, hit, state, actions, ctx) end
-        if views.floating_panels and views.floating_panels.render then
-            views.floating_panels.render(ass_pop, hit, state, actions, ctx)
+    if startup_exclusive then
+        -- 分支 A：启动加载独占期 —— 仅渲染加载层到 base，pop/menu 保持空串，
+        -- 且跳过逐帧 shader_bridge.push（仅首次推一次空槽），实现加载期 0 次渲染器缓存重建。
+        state.slots = {}
+        state.play_btn = nil
+        state.hover_pill.x = 0
+        state.hover_pill.y = 0
+        state.hover_pill.w = 0
+        state.hover_pill.h = 0
+        state.hover_pill.r = 0
+        state.hover_pill.a = 0
+        if views.loading and type(views.loading.render) == "function" then
+            views.loading.render(ass_base, hit, state, actions, ctx)
+        end
+        if not boot.loading_shader_cleared then
+            boot.loading_shader_cleared = true
+            pcall(shader_bridge.push, state, 0, false)
+        end
+    else
+        if startup_fading then
+            -- 分支 B：淡出期 —— 先铺底层真实 UI（欢迎页/顶栏/底栏）让液态玻璃在下方提前就位，
+            -- 再把加载层画到 z=3 的 ass_menu，随 loading_alpha 1→0 丝滑消融露出完整界面。
+            if views.welcome then views.welcome.render(ass_base, hit, state, actions, ctx) end
+            if views.topbar  then views.topbar.render(ass_base, hit, state, actions, ctx) end
+            if views.dock    then views.dock.render(ass_base, hit, state, actions, ctx) end
+            if views.drawer  then views.drawer.render(ass_pop, hit, state, actions, ctx) end
+            if views.toast   then views.toast.render(ass_pop, hit, state, actions, ctx) end
+            if views.floating_panels and views.floating_panels.render then
+                views.floating_panels.render(ass_pop, hit, state, actions, ctx)
+            end
+        elseif state.shortcut_manager_open and views.shortcut_manager and views.shortcut_manager.render then
+            -- Modal shortcut manager owns the overlay exclusively: hide the other
+            -- UI layers so the glass card sits on the dimmed video/aurora without
+            -- background widgets showing through the list.
+            views.shortcut_manager.render(ass_menu, hit, state, actions, ctx)
+        elseif state.web_panel and views.web_panel and views.web_panel.render then
+            -- 在线播放模态面板（弹幕设置滑块 / 清晰度 / 章节 / CC / 账号）独占 overlay，
+            -- 不再借用右键 context_menu 渲染，因此左键打开时不会出现右键菜单样式。
+            views.web_panel.render(ass_menu, hit, state, actions, ctx)
+        elseif not state.shortcut_manager_open and not state.web_panel then
+            -- Layer 1 (Base, z=1): Welcome/Stage -> Topbar -> Dock
+            if views.welcome then views.welcome.render(ass_base, hit, state, actions, ctx) end
+            if views.topbar  then views.topbar.render(ass_base, hit, state, actions, ctx) end
+            if views.dock    then views.dock.render(ass_base, hit, state, actions, ctx) end
+
+            -- Layer 2 (Popovers, z=2): Drawer -> Toast
+            if views.drawer  then views.drawer.render(ass_pop, hit, state, actions, ctx) end
+            if views.toast   then views.toast.render(ass_pop, hit, state, actions, ctx) end
+            if views.floating_panels and views.floating_panels.render then
+                views.floating_panels.render(ass_pop, hit, state, actions, ctx)
+            end
+
+            -- Layer 3 (Topmost Menus & Tooltips, z=3): ContextMenu -> Tooltip
+            if views.context_menu then views.context_menu.render(ass_menu, hit, state, actions, ctx) end
+            if views.tooltip      then views.tooltip.render(ass_menu, hit, state, actions, ctx) end
+            if views.floating_panels and views.floating_panels.render_drag_overlay then
+                views.floating_panels.render_drag_overlay(ass_menu, hit, state, actions, ctx)
+            end
         end
 
-        -- Layer 3 (Topmost Menus & Tooltips, z=3): ContextMenu -> Tooltip
-        if views.context_menu then views.context_menu.render(ass_menu, hit, state, actions, ctx) end
-        if views.tooltip      then views.tooltip.render(ass_menu, hit, state, actions, ctx) end
-        if views.floating_panels and views.floating_panels.render_drag_overlay then
-            views.floating_panels.render_drag_overlay(ass_menu, hit, state, actions, ctx)
+        -- Sync hover pill values into state for GPU shader
+        state.hover_pill.x = anim:get("hv_x")
+        state.hover_pill.y = anim:get("hv_y")
+        state.hover_pill.w = anim:get("hv_w")
+        state.hover_pill.h = anim:get("hv_h")
+        state.hover_pill.r = anim:get("hv_r")
+        state.hover_pill.a = anim:get("hv_a")
+
+        -- Non-blocking async push of GPU shader parameters
+        shader_bridge.push(state, now - start_time, false)
+
+        if startup_fading and views.loading and type(views.loading.render) == "function" then
+            views.loading.render(ass_menu, nil, state, actions, ctx)
         end
     end
-
-    -- Sync hover pill values into state for GPU shader
-    state.hover_pill.x = anim:get("hv_x")
-    state.hover_pill.y = anim:get("hv_y")
-    state.hover_pill.w = anim:get("hv_w")
-    state.hover_pill.h = anim:get("hv_h")
-    state.hover_pill.r = anim:get("hv_r")
-    state.hover_pill.a = anim:get("hv_a")
-
-    -- Non-blocking async push of GPU shader parameters
-    shader_bridge.push(state, now - start_time, false)
 
     -- Update each independent ASS overlay ONLY when its content actually changed
     local base_data = ass_base:build()
@@ -4931,8 +5335,8 @@ local function on_tick()
     -- Right drawer ▸ 工具 ▸ 实时渲染与媒体信息: resample on a slow cadence, and
     -- only while that card is actually on screen (an idle player pays nothing).
     if state.drawer_open and state.drawer_tab == "tools"
-        and (now - last_info_sample) >= 0.30 then
-        last_info_sample = now
+        and (now - boot.last_info_sample) >= 0.30 then
+        boot.last_info_sample = now
         collect_media_info()
         dirty = true
     end
@@ -4945,7 +5349,7 @@ local function on_tick()
             wake_anim_loop()
             return
         end
-    elseif state.mouse_down and state.active_drag_region and state.active_drag_region.on_drag and win_ffi and drag_phys_lbtn then
+    elseif state.mouse_down and state.active_drag_region and state.active_drag_region.on_drag and win_ffi and boot.drag_phys_lbtn then
         if not win_ffi.lbutton_down() then
             local r = state.active_drag_region
             state.mouse_down = false
@@ -4969,20 +5373,40 @@ local function on_tick()
     update_animation_targets(now)
     local moving = anim:step_all(dt)
 
+    -- 启动加载层：每帧同步弹簧值，判定就绪/安全超时，处理淡出收尾
+    if state.startup_loading then
+        state.startup_progress = anim:get("loading_progress")
+        state.startup_loading_alpha = anim:get("loading_alpha")
+        state.now = now
+        boot.check_startup_ready(now)
+        if state.startup_loading_fading and state.startup_loading_alpha <= 0.015 then
+            state.startup_loading = false
+            state.startup_loading_fading = false
+            state.startup_loading_alpha = 0
+            state.startup_progress = 1.0
+            -- 清空顶层 ov_menu（淡出期加载层所在层），无缝交接给稳态 UI
+            last_menu_data = ""
+            ov_menu.data = ""
+            ov_menu:update()
+            dirty = true
+        end
+    end
+
     -- Continuous aurora animation at smooth 30fps only when idle / audio stage
     local aurora_live = state.idle or (state.is_audio_only and not state.audio_viz)
     local tier_cfg = PERF_TIERS[perf_tier] or PERF_TIERS.high
-    local aurora_due = aurora_live and ((now - last_aurora_at) >= tier_cfg.aurora_dt)
+    local aurora_due = aurora_live and ((now - boot.last_aurora_at) >= tier_cfg.aurora_dt)
 
     -- 网页流活动期（缓冲胶囊 / 解析中 / 播放中的直播 LIVE 脉冲）保持 ~30fps 重绘
     local web_pulse = (state.web_buffering == true)
         or (state.web_pending == true)
         or (state.is_live == true and state.ui_visible == true)
-    local web_pulse_due = web_pulse and ((now - last_web_pulse_at) >= 0.032)
+    local web_pulse_due = web_pulse and ((now - boot.last_web_pulse_at) >= 0.032)
 
     -- Zero-overhead sleep when playback UI has completely faded out and no overlay is active
     local all_hidden = (not aurora_live)
         and (not web_pulse)
+        and (not state.startup_loading)
         and (not state.shortcut_manager_open)
         and (not state.web_panel)
         and (not moving)
@@ -4995,8 +5419,8 @@ local function on_tick()
         and (anim:get("tt_a") < 0.002)
 
     if all_hidden then
-        if not was_sleeping then
-            was_sleeping = true
+        if not boot.was_sleeping then
+            boot.was_sleeping = true
             dirty = false
             hit:clear()
             state.slots = {}
@@ -5022,11 +5446,17 @@ local function on_tick()
         sleep_anim_loop()
         return
     end
-    was_sleeping = false
+    boot.was_sleeping = false
+
+    local startup_exclusive = state.startup_loading and not state.startup_loading_fading
+    if state.startup_loading then
+        wake_anim_loop()
+    end
 
     -- Dynamic ProMotion-style frequency scaling: 120Hz while animating/dragging, low-rate idle otherwise
     if moving or state.mouse_down or win_drag ~= nil
         or state.mod_drag ~= nil or state.float_win_drag ~= nil or web_pulse
+        or state.startup_loading
         or (state.tooltip.id ~= nil and anim:get("tt_a") < 0.99) then
         wake_anim_loop()
     elseif not aurora_live and not dirty then
@@ -5037,9 +5467,26 @@ local function on_tick()
         wake_anim_loop()
     end
 
-    if moving or dirty or aurora_due or web_pulse_due then
-        if aurora_due then last_aurora_at = now end
-        if web_pulse_due then last_web_pulse_at = now end
+    -- 启动加载期渲染门控：独占加载期按 ~30fps 节流；淡出期按动画帧高帧率渲染
+    local startup_due = false
+    if state.startup_loading then
+        if state.startup_loading_fading then
+            startup_due = true
+        elseif (now - boot.last_startup_render_at) >= 0.032 then
+            boot.last_startup_render_at = now
+            startup_due = true
+        end
+    end
+    local should_render
+    if startup_exclusive then
+        should_render = startup_due
+    else
+        should_render = moving or dirty or aurora_due or web_pulse_due or startup_due
+    end
+
+    if should_render then
+        if aurora_due then boot.last_aurora_at = now end
+        if web_pulse_due then boot.last_web_pulse_at = now end
         dirty = false
         local t0 = mp.get_time()
         local ok, err = pcall(render_frame, now)
@@ -5055,81 +5502,235 @@ end
 -- Startup Bootstrap
 -- ------------------------------------------------------------------------------
 
-local ok_views, err_views = pcall(load_views)
-if not ok_views then
-    msg.error("Failed to load LiquidGlass views: " .. tostring(err_views))
-end
+-- 分帧非阻塞启动：轻量 loading 层顶层已加载，on_load hook 顶层已同步注册；
+-- 其余视图/配置/工具/音频/鉴权/极光拆成 3 个幂等切片，由 0.01s / 0.02s / 0.02s 依次推进。
+boot.busy = false
+boot.want_stage = 0
+boot.s1_started, boot.s1_done = false, false
+boot.s2_started, boot.s2_done = false, false
+boot.s3_started, boot.s3_done = false, false
 
--- PyInstaller 版 yt-dlp 启动时要解压到 %TEMP%：目录不存在/被清理工具删掉时
--- 会直接报 "Could not create temporary directory" 导致网页源无法解析（实测）。
--- 启动时补建一次，mpv 自带的 ytdl_hook 与我们自己的解析调用都会受益。
-if ytdlp and type(ytdlp.ensure_temp_dir) == "function" then
-    local ok_tmp, tmp_path = pcall(ytdlp.ensure_temp_dir)
-    if not ok_tmp or tmp_path == nil then
-        msg.warn("[web] TEMP 目录不可写，网页源解析可能失败")
-    elseif tmp_path ~= true then
-        msg.warn("[web] 已补建 TEMP 目录: " .. tostring(tmp_path))
+boot.apply_label = function(stage_label)
+    if state.web_pending then
+        state.startup_label = "正在解析网络视频…"
+    elseif (mp.get_property_bool("idle-active") == false) and boot.startup_has_external_media() then
+        state.startup_label = "正在加载媒体…"
+    else
+        state.startup_label = stage_label
     end
 end
 
-refresh_dpi_scale()
-if refresh_bili_login() and bili_auth and type(bili_auth.verify) == "function" then
-    bili_auth.verify(function(logged)
-        refresh_bili_login()
-        if not logged then
-            msg.verbose("[bili] 启动后台校验登录态无效")
+boot.slice1 = function()
+    -- Slice 1: 核心视图与配置
+    boot.apply_label("正在载入核心界面与配置…")
+    anim:set("loading_progress", 0.46)
+    local ok_v, err_v = pcall(load_views)
+    if not ok_v then
+        msg.error("Failed to load LiquidGlass views: " .. tostring(err_v))
+    end
+    if not views.loading then
+        local ok_l, mod = pcall(require, "views.loading")
+        if ok_l and type(mod) == "table" then
+            views.loading = mod
         end
+    end
+    pcall(function() refresh_dpi_scale() end)
+    local ok_pref, err_pref = pcall(function() actions:load_ui_prefs() end)
+    if not ok_pref then
+        msg.warn("[boot] load_ui_prefs failed: " .. tostring(err_pref))
+    end
+    state.stretch_mode = not state.preserve_aspect
+    pcall(function() sync_video_rect() end)
+    if state.recent_history then
+        local ok_recent, err_recent = pcall(function() actions:load_recent() end)
+        if not ok_recent then
+            msg.warn("[boot] load_recent failed: " .. tostring(err_recent))
+        end
+    else
+        state.recent = {}
+    end
+    local ok_pm, err_pm = pcall(function() pm:load_albums() end)
+    if not ok_pm then
+        msg.warn("[boot] load_albums failed: " .. tostring(err_pm))
+    end
+    pcall(update_sub_active)
+    if boot.ENV_PERF == "quality" or boot.ENV_PERF == "high" then
+        state.perf_mode = "high"
+    elseif boot.ENV_PERF == "balanced" then
+        state.perf_mode = "balanced"
+    elseif boot.ENV_PERF == "lite" then
+        state.perf_mode = "lite"
+    elseif boot.ENV_PERF == "auto" then
+        state.perf_mode = "auto"
+    end
+    pcall(function() sync_perf_mode(state.perf_mode, "startup") end)
+    state.startup_boot_stage = math.max(state.startup_boot_stage or 0, 1)
+    dirty = true
+    wake_anim_loop()
+end
+
+boot.slice2 = function()
+    -- Slice 2: 快捷键与工具组件
+    boot.apply_label("正在初始化快捷键与工具组件…")
+    anim:set("loading_progress", 0.78)
+    -- PyInstaller 版 yt-dlp 启动时要解压到 %TEMP%：目录不存在/被清理工具删掉时
+    -- 会直接报 "Could not create temporary directory" 导致网页源无法解析（实测）。
+    if ytdlp and type(ytdlp.ensure_temp_dir) == "function" then
+        local ok_tmp, tmp_path = pcall(ytdlp.ensure_temp_dir)
+        if not ok_tmp or tmp_path == nil then
+            msg.warn("[web] TEMP 目录不可写，网页源解析可能失败")
+        elseif tmp_path ~= true then
+            msg.warn("[web] 已补建 TEMP 目录: " .. tostring(tmp_path))
+        end
+    end
+    local ok_th, err_th = pcall(thumbnails.init, function()
         dirty = true
     end)
-end
-actions:load_ui_prefs()
-state.stretch_mode = not state.preserve_aspect
-sync_video_rect()
-if state.recent_history then
-    actions:load_recent()
-else
-    state.recent = {}
-end
-if ENV_PERF == "quality" or ENV_PERF == "high" then
-    state.perf_mode = "high"
-elseif ENV_PERF == "balanced" then
-    state.perf_mode = "balanced"
-elseif ENV_PERF == "lite" then
-    state.perf_mode = "lite"
-elseif ENV_PERF == "auto" then
-    state.perf_mode = "auto"
-end
-sync_perf_mode(state.perf_mode, "startup")
-if audio and type(audio.start) == "function" then
-    local ok_start, err_start = pcall(audio.start, audio)
-    if not ok_start then
-        msg.error("[audio] start failed: " .. tostring(err_start))
+    if not ok_th then
+        msg.warn("[boot] thumbnails.init failed: " .. tostring(err_th))
     end
+    if keybind and type(keybind.start) == "function" then
+        local ok_kb_start, err_kb_start = pcall(keybind.start, keybind)
+        if not ok_kb_start then
+            msg.warn("[keys] start failed: " .. tostring(err_kb_start))
+        end
+    end
+    -- Expose per-process Named Pipe JSON IPC for live two-way Advanced Settings window
+    local cur_ipc = mp.get_property("input-ipc-server")
+    if not cur_ipc or cur_ipc == "" then
+        local pid = mp.get_property_number("pid") or math.floor(mp.get_time() * 1000)
+        local pipe = "\\\\.\\pipe\\lg_mpv_" .. tostring(pid)
+        if pcall(mp.set_property, "input-ipc-server", pipe) then
+            state.ipc_pipe = pipe
+        end
+    else
+        state.ipc_pipe = cur_ipc
+    end
+    state.startup_boot_stage = math.max(state.startup_boot_stage or 0, 2)
+    dirty = true
+    wake_anim_loop()
 end
-pm:load_albums()
-update_sub_active()
-if keybind and type(keybind.start) == "function" then
-    local ok_kb_start, err_kb_start = pcall(keybind.start, keybind)
-    if not ok_kb_start then
-        msg.warn("[keys] start failed: " .. tostring(err_kb_start))
+
+boot.slice3 = function()
+    -- Slice 3: 音频 / 鉴权 / 极光
+    boot.apply_label("正在唤醒液态玻璃画布…")
+    anim:set("loading_progress", 0.94)
+    if audio and type(audio.start) == "function" then
+        local ok_start, err_start = pcall(audio.start, audio)
+        if not ok_start then
+            msg.error("[audio] start failed: " .. tostring(err_start))
+        end
+    end
+    refresh_bili_login()
+    if bili_auth and type(bili_auth.verify) == "function" then
+        bili_auth.verify(function(logged, uname, acct, verr)
+            refresh_bili_login()
+            if not logged and (verr == "code=-101" or verr == "not-logged-in") then
+                invalidate_bili_caches()
+                msg.warn("[bili] 启动校验登录态已失效 (" .. tostring(verr) .. ")，已切换为未登录状态")
+            end
+            dirty = true
+        end)
+    end
+    -- 空载才拉起待机极光：无媒体路径、非 web_pending、播放列表为空且未见过外部媒体
+    local p = mp.get_property("path")
+    local has_path = type(p) == "string" and p ~= ""
+    local pl = mp.get_property_native("playlist") or {}
+    if (not has_path) and (not state.web_pending) and (#pl == 0)
+        and (not boot.startup_media_seen) and mp.get_property_bool("idle-active") then
+        enter_idle_aurora()
+    end
+    state.startup_boot_stage = math.max(state.startup_boot_stage or 0, 3)
+    dirty = true
+    wake_anim_loop()
+end
+
+boot.ensure_boot_stage = function(target)
+    target = tonumber(target) or 3
+    target = math.floor(target)
+    if target < 0 then target = 0 end
+    if target > 3 then target = 3 end
+    if target > boot.want_stage then
+        boot.want_stage = target
+    end
+    if boot.busy then
+        return
+    end
+    boot.busy = true
+    if boot.want_stage >= 1 and not boot.s1_done then
+        if not boot.s1_started then
+            boot.s1_started = true
+            local ok, err = pcall(boot.slice1)
+            if not ok then
+                msg.error("[boot] slice1 failed: " .. tostring(err))
+            end
+        end
+        boot.s1_done = true
+    end
+    if boot.want_stage >= 2 and boot.s1_done and not boot.s2_done then
+        if not boot.s2_started then
+            boot.s2_started = true
+            local ok, err = pcall(boot.slice2)
+            if not ok then
+                msg.error("[boot] slice2 failed: " .. tostring(err))
+            end
+        end
+        boot.s2_done = true
+    end
+    if boot.want_stage >= 3 and boot.s2_done and not boot.s3_done then
+        if not boot.s3_started then
+            boot.s3_started = true
+            local ok, err = pcall(boot.slice3)
+            if not ok then
+                msg.error("[boot] slice3 failed: " .. tostring(err))
+            end
+        end
+        boot.s3_done = true
+    end
+    boot.busy = false
+end
+
+boot.ensure_boot_ready_sync = function()
+    if boot.ensure_boot_stage then
+        boot.ensure_boot_stage(3)
     end
 end
 
--- Expose per-process Named Pipe JSON IPC for live two-way Advanced Settings window
-local cur_ipc = mp.get_property("input-ipc-server")
-if not cur_ipc or cur_ipc == "" then
-    local pid = mp.get_property_number("pid") or math.floor(mp.get_time() * 1000)
-    local pipe = "\\\\.\\pipe\\lg_mpv_" .. tostring(pid)
-    if pcall(mp.set_property, "input-ipc-server", pipe) then
-        state.ipc_pipe = pipe
+-- 启动前最小同步：刷新缩放、识别命令行直接传入的媒体/网页，避免空载极光误抢占
+refresh_dpi_scale()
+boot.detect_preboot_media = function()
+    local prep = mp.get_property("path")
+    if type(prep) == "string" and prep ~= "" and not is_aurora_path(prep) then
+        boot.startup_media_seen = true
+        state.startup_label = "正在加载媒体…"
+        return
     end
-else
-    state.ipc_pipe = cur_ipc
+    local pl0 = mp.get_property_native("playlist") or {}
+    for i = 1, #pl0 do
+        local fn = type(pl0[i]) == "table" and pl0[i].filename or nil
+        if type(fn) == "string" and fn ~= "" and not is_aurora_path(fn) then
+            boot.startup_media_seen = true
+            state.startup_label = "正在加载媒体…"
+            return
+        end
+    end
 end
+boot.detect_preboot_media()
 
 high_rate_active = true
-local start_hz = (PERF_TIERS[perf_tier] and PERF_TIERS[perf_tier].hz) or 120
-anim_timer = mp.add_periodic_timer(1 / start_hz, on_tick)
+boot.start_hz = (PERF_TIERS[perf_tier] and PERF_TIERS[perf_tier].hz) or 120
+anim_timer = mp.add_periodic_timer(1 / boot.start_hz, on_tick)
+
+-- 分帧启动：0.01s → 0.02s → 0.02s 依次推进，保证 loading 画面首个有效帧即立绘
+mp.add_timeout(0.01, function()
+    boot.ensure_boot_stage(1)
+    mp.add_timeout(0.02, function()
+        boot.ensure_boot_stage(2)
+        mp.add_timeout(0.02, function()
+            boot.ensure_boot_stage(3)
+        end)
+    end)
+end)
 
 -- UI 性能看门狗：3.0s 一轮，仅在 auto 模式下生效。
 -- 只统计连续 4 轮（12s）的严重 UI/VO 丢帧或渲染耗时异常才逐级降档，
@@ -5140,7 +5741,7 @@ mp.add_periodic_timer(3.0, function()
     end
     local now = mp.get_time()
     if now < perf_cooldown_until or state.idle or not state.has_media
-        or state.pause or win_drag ~= nil or was_sleeping then
+        or state.pause or win_drag ~= nil or boot.was_sleeping then
         perf_last_drops = nil
         perf_last_dec_drops = nil
         perf_bad_rounds = 0
@@ -5202,11 +5803,3 @@ end)
 -- Ensure Windows DPI scale is re-synced once window handle settles after launch
 mp.add_timeout(0.15, refresh_dpi_scale)
 mp.add_timeout(0.40, refresh_dpi_scale)
-
--- Launch idle fluid aurora welcome page automatically when started with no file
-mp.add_timeout(0.08, function()
-    local p = mp.get_property("path")
-    if (not p or p == "") and mp.get_property_bool("idle-active") then
-        enter_idle_aurora()
-    end
-end)

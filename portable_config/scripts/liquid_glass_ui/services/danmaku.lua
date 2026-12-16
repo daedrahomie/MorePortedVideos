@@ -5,20 +5,23 @@
     硬件 VSync 逐帧绘制，不再落盘 .ass、不再挂字幕轨。
 
     数据源（公开接口，无需登录）：
-      主：https://api.bilibili.com/x/v1/dm/list.so?oid=<cid>
-      备：https://comment.bilibili.com/<cid>.xml
+      主：https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=<cid>&segment_index=<idx>
+          （桌面 Web Protobuf 分段弹幕，纯 Lua wire 解码）
+      备：https://api.bilibili.com/x/v1/dm/list.so?oid=<cid>
+          https://comment.bilibili.com/<cid>.xml
       curl --compressed 负责 deflate 解压；cid 由 ytdlp 元数据或
       https://api.bilibili.com/x/web-interface/view?bvid=<BV...> 提供。
 
     纯函数（可单测）：
       M.parse_xml(xml)            -> { {t,mode,size,color,text}, ... }
+      M.parse_seg_protobuf(bin)   -> { {t,mode,size,color,text,...}, ... }
       M.build_ass(items, opts, width, height[, cc_cues]) -> ass 文本（向后兼容）
       M.measure(text, size)       -> 估算像素宽
       M._create_clock()           -> 相位锁定虚拟播放时钟
       M.layout_items(items, opts, width, height) -> 轨道分配 / 布局
       M.render_frame_ass(layout, t_now)          -> 当前帧 ass-events 文本
     副作用：
-      M.fetch(cid, cb[, opts])    -> 异步 curl；cb(xml|nil, err)
+      M.fetch(cid, cb[, opts])    -> 异步 curl；cb(items|nil, err)（items._source = seg.so|xml）
       M.apply(items, opts, cb, cc_cues) / M.disable() /
       M.cleanup() / M.set_cc_cues(cues) / M.set_cid(cid) /
       M.set_perf_lite(flag) / M.status()
@@ -42,11 +45,13 @@ M.DEFAULT = {
     opacity = 0.85,     -- 整体不透明度
     speed = 1.0,        -- 滚动速度倍率（越大越快）
     density = 1.6,      -- 同屏密度（0.3~1.6）：bilibili 默认最高密度，可在弹幕设置滑块调低
-    area = 0.65,        -- 弹幕占用画面高度比例（0.2~1.0）
-    ttl = 8.0,          -- 顶部/底部弹幕停留秒数
+    area = 0.85,        -- 弹幕占用画面高度比例（0.2~1.0），默认保留底部字幕安全区
+    ttl = 5.0,          -- 兼容旧参：未提供 fixed_ttl 时的顶/底停留秒数
+    fixed_ttl = 5.0,    -- 顶部/底部弹幕停留秒数
+    scroll_dur = 12.0,  -- 1920 宽度下滚动基准时长（约 160 px/s）
+    outline_ratio = 0.042, -- 描边宽度按字号等比缩放（28px ≈ 1.18，clamp 0.65~1.80）
     bold = false,
-    outline = 2.0,
-    max_items = 4000,   -- 单次最多渲染多少条（防止超长视频爆 libass）
+    max_items = 24000,  -- 单次最多渲染多少条（热门视频不再被 4000 砍掉）
 }
 
 local state = {
@@ -84,6 +89,14 @@ end
 
 local function opts_now()
     return state.opts or M.DEFAULT
+end
+
+--- 诊断日志：纯标准 Lua 测试环境（无 mp.msg）下静默跳过；永不抛错
+local function info_log(fmt, ...)
+    if type(mp) == "table" and mp.msg and type(mp.msg.info) == "function" then
+        local msg = string.format(fmt, ...)
+        pcall(mp.msg.info, msg)
+    end
 end
 
 -- ---------------------------------------------------------------- 纯函数
@@ -145,6 +158,10 @@ end
 --- 解析哔哩哔哩 XML：<d p="t,mode,size,color,ts,pool,uid,rowid" ...>text</d>
 --- 属性顺序/引号风格都容错（p 不一定排第一）
 function M.parse_xml(xml)
+    -- 兼容桥：fetch 现返回已解析的 items 表；旧调用方执行 parse_xml(fetch结果) 时原样透传
+    if type(xml) == "table" then
+        return xml
+    end
     local out = {}
     if type(xml) ~= "string" then
         return out
@@ -229,6 +246,146 @@ local function ass_color(rgb)
     return string.format("&H%02X%02X%02X&", b, g, r)
 end
 
+local function clamp_num(v, lo, hi)
+    v = tonumber(v)
+    if not v or v ~= v then return lo end
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+--- 单条描边宽度：默认按字号等比缩放（0.042），显式 opts.outline 则按 28px 基准缩放
+local function outline_for(size, opts)
+    local explicit = opts and tonumber(opts.outline) or nil
+    if explicit and explicit > 0 then
+        return explicit * (size / 28.0)
+    end
+    local ratio = opts and tonumber(opts.outline_ratio) or nil
+    if not ratio or ratio <= 0 then ratio = M.DEFAULT.outline_ratio end
+    return clamp_num(size * ratio, 0.65, 1.80)
+end
+
+local function shadow_for(size)
+    return clamp_num(size * 0.028, 0.50, 1.10)
+end
+
+--- 统一计算该画布/参数下的版式参数（build_ass 与 layout_items 共用）
+local function style_doc_params(opts, W, H)
+    opts = opts or {}
+    local base = math.max(12, math.floor(H * 0.026))
+    local font = math.max(1, math.floor(base * (tonumber(opts.font_scale) or 1.0)))
+    local opacity = clamp_num(opts.opacity or 0.85, 0.0, 1.0)
+    local a_text = math.floor(255 * (1 - opacity) + 0.5)
+    local a_shadow = math.floor(255 * (1 - opacity * 0.86) + 0.5)
+    if a_shadow < a_text then a_shadow = a_text end
+    if a_shadow > 255 then a_shadow = 255 end
+
+    local density = clamp_num(opts.density or 1.6, 0.3, 1.6)
+    local dnorm = clamp_num((density - 0.3) / 1.3, 0, 1)
+    local area_in = clamp_num(opts.area or 0.85, 0.2, 1.0)
+    local eff_area = clamp_num(area_in * (0.55 + 0.45 * dnorm), 0.42, 0.92)
+    local lane_h = math.max(font + 2, math.floor(font * 1.12))
+    local lines = math.max(1, math.floor((H * eff_area) / lane_h))
+    local gap = font * clamp_num(1.35 - 0.65 * dnorm, 0.30, 1.50)
+
+    local scroll_dur = math.max(2.0, tonumber(opts.scroll_dur) or M.DEFAULT.scroll_dur)
+    local speed = clamp_num(opts.speed or 1.0, 0.2, 5.0)
+    local px_per_sec = math.max(35, (W / scroll_dur) * speed)
+
+    local fixed_ttl = tonumber(opts.fixed_ttl)
+    if not fixed_ttl then fixed_ttl = tonumber(opts.ttl) end
+    if not fixed_ttl then fixed_ttl = M.DEFAULT.fixed_ttl end
+    fixed_ttl = clamp_num(fixed_ttl, 2.0, 15.0)
+
+    local max_layers = 1
+    if density >= 0.9 then
+        if density >= 1.4 then
+            max_layers = 3
+        elseif density >= 1.0 then
+            max_layers = 2
+        end
+    end
+
+    return {
+        base = base, font = font, opacity = opacity,
+        a_text = a_text, a_shadow = a_shadow,
+        density = density, dnorm = dnorm, eff_area = eff_area,
+        lane_h = lane_h, lines = lines, gap = gap,
+        scroll_dur = scroll_dur, speed = speed, px_per_sec = px_per_sec,
+        fixed_ttl = fixed_ttl, max_layers = max_layers,
+    }
+end
+
+--- 轨道网格：每层独立记录 entry_free / exit_t，主层严格防追尾，溢出层受控叠层
+local function new_lane_grid(P)
+    local grid = { lanes = {} }
+    for layer = 0, P.max_layers - 1 do
+        grid.lanes[layer] = {}
+    end
+    return grid
+end
+
+local function scroll_lane_ok(st, t, v, gap)
+    if not st then return true end
+    if t < st.entry_free then return false end
+    if t >= st.exit_t then return true end
+    if v <= st.v + 1e-6 then return true end
+    -- 后发弹幕更快时计算追尾时刻：必须晚于前一条完全离屏（exit_t）
+    local gap_now = st.v * (t - st.t0) - st.w
+    if gap_now < 0 then gap_now = 0 end
+    local catch_t = t + gap_now / (v - st.v)
+    return catch_t >= st.exit_t - 1e-6
+end
+
+local function alloc_scroll_slot(P, grid, t, w, v, dur, gap, H)
+    local chosen_layer, chosen_lane
+    local arr0 = grid.lanes[0]
+    for i = 0, P.lines - 1 do
+        if scroll_lane_ok(arr0[i], t, v, gap) then
+            chosen_layer = 0
+            chosen_lane = i
+            break
+        end
+    end
+    if chosen_lane == nil and P.max_layers > 1 then
+        local best_exit = math.huge
+        for layer = 1, P.max_layers - 1 do
+            local arr = grid.lanes[layer]
+            for i = 0, P.lines - 1 do
+                local st = arr[i]
+                if scroll_lane_ok(st, t, v, gap) then
+                    local ex = st and st.exit_t or 0
+                    if ex < best_exit then
+                        best_exit = ex
+                        chosen_layer = layer
+                        chosen_lane = i
+                    end
+                end
+            end
+        end
+    end
+    if chosen_lane == nil then
+        return nil
+    end
+    local layer = chosen_layer or 0
+    local off = 0
+    if layer > 0 then
+        off = math.floor(P.lane_h * (layer / P.max_layers) + 0.5)
+    end
+    local y = math.floor(chosen_lane * P.lane_h + P.font * 0.15) + off
+    if y < 0 then y = 0 end
+    local ymax = H - P.font
+    if ymax < 0 then ymax = 0 end
+    if y > ymax then y = ymax end
+
+    grid.lanes[layer][chosen_lane] = {
+        t0 = t, w = w, v = v,
+        exit_t = t + dur,
+        entry_free = t + (w + gap) / v,
+    }
+    return layer, chosen_lane, y
+end
+
 --- 把弹幕列表转成完整 ASS。opts 见 M.DEFAULT；width/height 为 PlayRes 分辨率。
 --- cc_cues（可选）：{ { start=秒, stop=秒, text=文本 }, ... }，以独立 CC 样式渲染。
 --- 向后兼容：保留 Layer=0（滚动）/ Layer=1（固定）/ Layer=10（CC）布局。
@@ -239,26 +396,13 @@ function M.build_ass(items, opts, width, height, cc_cues)
     if W <= 0 then W = 1920 end
     if H <= 0 then H = 1080 end
 
-    local base = math.max(12, math.floor(H * 0.026))    -- 与 sub-font-size 视觉量级接近
-    local font = math.max(1, math.floor(base * (tonumber(opts.font_scale) or 1.0)))
-    local alpha = string.format("&H%02X&", math.floor(255 * (1 - (tonumber(opts.opacity) or 0.85))))
-    local outline = tonumber(opts.outline) or 2.0
+    local P = style_doc_params(opts, W, H)
+    local font = P.font
     local bold = opts.bold and -1 or 0
-    local speed = math.max(0.2, tonumber(opts.speed) or 1.0)
-    local ttl = math.max(2.0, tonumber(opts.ttl) or 8.0)
-    local area = math.max(0.2, math.min(1.0, tonumber(opts.area) or 0.65))
-    local density = math.max(0.3, math.min(1.6, tonumber(opts.density) or 1.6))
+    local style_bord = outline_for(font, opts)
+    local style_shad = shadow_for(font)
 
-    -- 行高不得小于字号；density 只缩放横向间距，不改变纵向行数（避免不同字号时纵向重叠）
-    local lane_h = math.max(font, math.floor(font * 1.28))
-    local lines = math.max(1, math.floor((H * area) / lane_h))
-    local gap = font * (1.2 / density)
-
-    -- 近匀速滚动：速度由 ttl/speed 决定，宽度只影响通过时间
-    local px_per_sec = math.max(80, (W / ttl) * speed)
-
-    -- 滚动轨占用：lane -> 该轨下一条可以进入的时刻（秒）
-    local scroll_busy = {}
+    local grid = new_lane_grid(P)
     local top_free, bot_free = {}, {}
 
     local ev = {}
@@ -270,8 +414,8 @@ function M.build_ass(items, opts, width, height, cc_cues)
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,"
             .. " Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle,"
             .. " Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        string.format("Style: DM,HarmonyOS Sans SC,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,%d,0,0,0,100,100,0,0,1,%.1f,0,7,0,0,0,1",
-            font, bold, outline),
+        string.format("Style: DM,HarmonyOS Sans SC,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,%d,0,0,0,100,100,0,0,1,%.2f,%.2f,7,0,0,0,1",
+            font, bold, style_bord, style_shad),
     }
 
     local has_cc = type(cc_cues) == "table" and #cc_cues > 0
@@ -286,7 +430,7 @@ function M.build_ass(items, opts, width, height, cc_cues)
     head[#head + 1] = "[Events]"
     head[#head + 1] = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
 
-    local max_items = math.max(1, tonumber(opts.max_items) or 4000)
+    local max_items = math.max(1, tonumber(opts.max_items) or M.DEFAULT.max_items)
     local count = 0
     for _, d in ipairs(items or {}) do
         if count >= max_items then break end
@@ -297,32 +441,25 @@ function M.build_ass(items, opts, width, height, cc_cues)
                 local size = math.max(10, math.floor(font * (tonumber(d.size) or 25) / 25.0))
                 local w = M.measure(text, size)
                 local color = ass_color(tonumber(d.color) or 0xFFFFFF)
-                local tag_head = string.format("{\\an7\\c%s\\alpha%s", color, alpha)
+                local bord = outline_for(size, opts)
+                local shad = shadow_for(size)
+                local tag_head = string.format(
+                    "{\\an7\\c%s\\1a&H%02X&\\3a&H%02X&\\4a&H%02X&\\bord%.2f\\shad%.2f",
+                    color, P.a_text, P.a_text, P.a_shadow, bord, shad)
                 local t = tonumber(d.t) or 0
                 local ok = false
 
                 if mode == 1 or mode == 2 or mode == 3 or mode == 6 then
-                    local dur = math.max(3.0, math.min(14.0, (W + w) / px_per_sec))
-                    local lane
-                    for i = 0, lines - 1 do
-                        local busy = scroll_busy[i]
-                        if not busy or t >= busy then
-                            lane = i
-                            break
-                        end
-                    end
-                    if lane then
-                        local y = math.floor(lane * lane_h + font * 0.15)
+                    local dur = clamp_num((W + w) / P.px_per_sec, 3.5, 28.0)
+                    local v = (W + w) / dur
+                    local layer, lane, y = alloc_scroll_slot(P, grid, t, w, v, dur, P.gap, H)
+                    if lane ~= nil then
                         local x0, x1 = W, -w
                         if mode == 6 then x0, x1 = -w, W end
                         ev[#ev + 1] = string.format(
                             "Dialogue: 0,%s,%s,DM,,0,0,0,,%s\\move(%d,%d,%d,%d)}%s",
                             ass_time(t), ass_time(t + dur), tag_head,
                             x0, y, x1, y, ass_escape(text))
-                        local v = (W + w) / dur
-                        if v < 1 then v = 1 end
-                        -- 尾巴让出 (gap) 后，下一条才可进入同一轨
-                        scroll_busy[lane] = t + (w + gap) / v
                         ok = true
                     end
                 elseif mode == 4 or mode == 5 then
@@ -330,20 +467,20 @@ function M.build_ass(items, opts, width, height, cc_cues)
                     local is_top = (mode == 5)
                     local free = is_top and top_free or bot_free
                     local lane
-                    for i = 0, lines - 1 do
+                    for i = 0, P.lines - 1 do
                         if (free[i] or 0) <= t then
                             lane = i
                             break
                         end
                     end
                     if lane then
-                        local dur = math.max(2.0, ttl * 0.6)
+                        local dur = P.fixed_ttl
                         local y, an
                         if is_top then
-                            y = math.floor(lane * lane_h + font * 0.15)
+                            y = math.floor(lane * P.lane_h + font * 0.15)
                             an = "\\an8"
                         else
-                            y = math.floor(H - size - lane * lane_h)
+                            y = math.floor(H - size - lane * P.lane_h)
                             an = "\\an2"
                         end
                         ev[#ev + 1] = string.format(
@@ -457,7 +594,7 @@ function M._create_clock()
 end
 
 --- 一次性 O(N) 轨道分配 + 样式预拼接（滚动/固定/无纵向重叠复用 build_ass 的规则）。
---- 返回 { W, H, font, opts, max_dur, entries, cc_entries, cc_max_dur }，entries 按 t0 升序。
+--- 返回 { W, H, font, opts, max_dur, entries, cc_entries, cc_max_dur, ...诊断字段 }，entries 按 t0 升序。
 function M.layout_items(items, opts, width, height, cc_cues)
     local copy_opts = copy(opts or M.DEFAULT)
     opts = copy_opts
@@ -466,33 +603,22 @@ function M.layout_items(items, opts, width, height, cc_cues)
     if W <= 0 then W = 1920 end
     if H <= 0 then H = 1080 end
 
-    local base = math.max(12, math.floor(H * 0.026))
-    local font = math.max(1, math.floor(base * (tonumber(opts.font_scale) or 1.0)))
-    local alpha = string.format("&H%02X&", math.floor(255 * (1 - (tonumber(opts.opacity) or 0.85))))
-    local outline = tonumber(opts.outline) or 2.0
-    local bold = opts.bold and -1 or 0
+    local P = style_doc_params(opts, W, H)
+    local font = P.font
     local bold_flag = opts.bold and 1 or 0
-    local speed = math.max(0.2, tonumber(opts.speed) or 1.0)
-    local ttl = math.max(2.0, tonumber(opts.ttl) or 8.0)
-    local area = math.max(0.2, math.min(1.0, tonumber(opts.area) or 0.65))
-    local density = math.max(0.3, math.min(1.6, tonumber(opts.density) or 1.6))
 
-    local lane_h = math.max(font, math.floor(font * 1.28))
-    local lines = math.max(1, math.floor((H * area) / lane_h))
-    local gap = font * (1.2 / density)
-    local px_per_sec = math.max(80, (W / ttl) * speed)
-
-    local scroll_busy = {}
+    local grid = new_lane_grid(P)
     local top_free, bot_free = {}, {}
     local entries = {}
     local max_dur = 1.0
+    local processed = 0
+    local placed = 0
 
-    local max_items = math.max(1, tonumber(opts.max_items) or 4000)
+    local max_items = math.max(1, tonumber(opts.max_items) or M.DEFAULT.max_items)
     local item_list = type(items) == "table" and items or {}
     local total = #item_list
     local sample = total > max_items
     local iter = sample and max_items or total
-    local count = 0
     for k = 1, iter do
         local d
         if sample then
@@ -503,42 +629,36 @@ function M.layout_items(items, opts, width, height, cc_cues)
         if type(d) == "table" then
             local text = tostring(d.text or "")
             if text ~= "" then
+                processed = processed + 1
                 local mode = tonumber(d.mode) or 1
                 local size = math.max(10, math.floor(font * (tonumber(d.size) or 25) / 25.0))
                 local w = M.measure(text, size)
                 local color = ass_color(tonumber(d.color) or 0xFFFFFF)
                 local t = tonumber(d.t) or 0
                 local body = ass_escape(text)
+                local bord = outline_for(size, opts)
+                local shad = shadow_for(size)
                 local ok = false
 
                 if mode == 1 or mode == 2 or mode == 3 or mode == 6 then
-                    local dur = math.max(3.0, math.min(14.0, (W + w) / px_per_sec))
-                    local lane
-                    for i = 0, lines - 1 do
-                        local busy = scroll_busy[i]
-                        if not busy or t >= busy then
-                            lane = i
-                            break
-                        end
-                    end
-                    if lane then
+                    local dur = clamp_num((W + w) / P.px_per_sec, 3.5, 28.0)
+                    local v = (W + w) / dur
+                    local layer, lane, y = alloc_scroll_slot(P, grid, t, w, v, dur, P.gap, H)
+                    if lane ~= nil then
                         local t0 = t
                         local t1 = t0 + dur
                         local x0, x1 = W, -w
                         if mode == 6 then x0, x1 = -w, W end
-                        local y = math.floor(lane * lane_h + font * 0.15)
                         local prefix = string.format(
-                            "{\\an7\\fnHarmonyOS Sans SC\\fs%d\\b%d\\bord%.1f\\shad0\\1c%s\\3c&H000000&\\4a&HFF&\\1a%s\\3a%s",
-                            size, bold_flag, outline, color, alpha, alpha)
+                            "{\\an7\\fnHarmonyOS Sans SC\\fs%d\\b%d\\bord%.2f\\shad%.2f\\1c%s\\3c&H000000&\\4c&H000000&\\1a&H%02X&\\3a&H%02X&\\4a&H%02X&",
+                            size, bold_flag, bord, shad, color, P.a_text, P.a_text, P.a_shadow)
                         entries[#entries + 1] = {
                             t0 = t0, t1 = t1, dur = dur,
                             x0 = x0, x1 = x1, y = y, scroll = true,
                             prefix = prefix, body = body,
                             text = text, size = size, color = color, mode = mode,
+                            layer = layer or 0, lane = lane, bord = bord, shad = shad,
                         }
-                        local v = (W + w) / dur
-                        if v < 1 then v = 1 end
-                        scroll_busy[lane] = t0 + (w + gap) / v
                         if dur > max_dur then max_dur = dur end
                         ok = true
                     end
@@ -546,33 +666,35 @@ function M.layout_items(items, opts, width, height, cc_cues)
                     local is_top = (mode == 5)
                     local free = is_top and top_free or bot_free
                     local lane
-                    for i = 0, lines - 1 do
+                    for i = 0, P.lines - 1 do
                         if (free[i] or 0) <= t then
                             lane = i
                             break
                         end
                     end
                     if lane then
-                        local dur = math.max(2.0, ttl * 0.6)
+                        local dur = P.fixed_ttl
                         local t0 = t
                         local t1 = t0 + dur
                         local x = math.floor(W / 2)
                         local y, an_num
                         if is_top then
-                            y = math.floor(lane * lane_h + font * 0.15)
+                            y = math.floor(lane * P.lane_h + font * 0.15)
                             an_num = 8
                         else
-                            y = math.floor(H - size - lane * lane_h)
+                            y = math.floor(H - size - lane * P.lane_h)
                             an_num = 2
                         end
                         local line = string.format(
-                            "{\\an%d\\pos(%d,%d)\\fnHarmonyOS Sans SC\\fs%d\\b%d\\bord%.1f\\shad0\\1c%s\\3c&H000000&\\4a&HFF&\\1a%s\\3a%s}%s",
-                            an_num, x, y, size, bold_flag, outline, color, alpha, alpha, body)
+                            "{\\an%d\\pos(%d,%d)\\fnHarmonyOS Sans SC\\fs%d\\b%d\\bord%.2f\\shad%.2f\\1c%s\\3c&H000000&\\4c&H000000&\\1a&H%02X&\\3a&H%02X&\\4a&H%02X&}%s",
+                            an_num, x, y, size, bold_flag, bord, shad, color,
+                            P.a_text, P.a_text, P.a_shadow, body)
                         entries[#entries + 1] = {
                             t0 = t0, t1 = t1, dur = dur,
                             x = x, y = y, an = an_num, scroll = false,
                             line = line, body = body,
                             text = text, size = size, color = color, mode = mode,
+                            bord = bord, shad = shad,
                         }
                         free[lane] = t1
                         if dur > max_dur then max_dur = dur end
@@ -580,7 +702,7 @@ function M.layout_items(items, opts, width, height, cc_cues)
                     end
                 end
 
-                if ok then count = count + 1 end
+                if ok then placed = placed + 1 end
             end
         end
     end
@@ -591,6 +713,10 @@ function M.layout_items(items, opts, width, height, cc_cues)
         end
         return a.t0 < b.t0
     end)
+
+    local dropped = processed - placed
+    info_log("[danmaku] layout total=%d placed=%d dropped=%d lanes=%d area=%.2f scroll_dur=%.1f bord=%.2f",
+        processed, placed, dropped, P.lines, P.eff_area, P.scroll_dur, outline_for(font, opts))
 
     local cc_entries = {}
     local cc_max_dur = 1.0
@@ -630,6 +756,14 @@ function M.layout_items(items, opts, width, height, cc_cues)
         entries = entries,
         cc_entries = cc_entries,
         cc_max_dur = cc_max_dur,
+        lanes = P.lines,
+        eff_area = P.eff_area,
+        scroll_dur = P.scroll_dur,
+        max_layers = P.max_layers,
+        total = processed,
+        placed = placed,
+        dropped = dropped,
+        bord = outline_for(font, opts),
     }
 end
 
@@ -650,7 +784,7 @@ function M.render_frame_ass(layout, t_now)
     local out = {}
 
     if n > 0 then
-        local max_dur = tonumber(layout.max_dur) or 14
+        local max_dur = tonumber(layout.max_dur) or 28
         if max_dur < 0 then max_dur = 0 end
         local win_start = t_now - max_dur - 0.1
 
@@ -1313,6 +1447,281 @@ local function valid_danmaku_xml(out)
         or (out:find("<d%s+p=") ~= nil)
 end
 
+-- ---------------------------------------------------------------- Protobuf wire 解码（纯 Lua 5.1/LuaJIT，无位运算）
+
+local function pb_read_varint(s, pos)
+    local len = #s
+    local result = 0
+    local shift = 0
+    while pos <= len do
+        local b = string.byte(s, pos)
+        pos = pos + 1
+        if shift < 56 then
+            result = result + (b % 128) * (2 ^ shift)
+        end
+        if b < 128 then
+            return result, pos
+        end
+        shift = shift + 7
+        if shift > 70 then
+            return nil, pos
+        end
+    end
+    return nil, pos
+end
+
+local function pb_read_bytes(s, pos)
+    local len = #s
+    local n, p = pb_read_varint(s, pos)
+    if not n then return nil, len + 1 end
+    if n < 0 or n > len - p + 1 then
+        return nil, len + 1
+    end
+    return string.sub(s, p, p + n - 1), p + n
+end
+
+local function pb_skip_field(s, pos, wt)
+    local len = #s
+    if wt == 0 then
+        local v, p = pb_read_varint(s, pos)
+        if v == nil then return nil end
+        return p
+    elseif wt == 1 then
+        if pos + 7 > len then return nil end
+        return pos + 8
+    elseif wt == 2 then
+        local n, p = pb_read_varint(s, pos)
+        if not n then return nil end
+        if n < 0 or n > len - p + 1 then return nil end
+        return p + n
+    elseif wt == 5 then
+        if pos + 3 > len then return nil end
+        return pos + 4
+    end
+    return nil
+end
+
+local function pb_decode_elem(buf)
+    local pos, len = 1, #buf
+    -- 兼容两种字段编号：任务约定 weight=11/pool=12；线上 proto 为 weight=9/pool=11
+    local id, progress, mode, fontsize, color, content, f9, f11, f12
+    while pos <= len do
+        local key, p = pb_read_varint(buf, pos)
+        if not key then break end
+        local wt = key % 8
+        local field = math.floor(key / 8)
+        if field == 0 then break end
+        pos = p
+        local v, p2
+        if field == 1 and wt == 0 then
+            v, p2 = pb_read_varint(buf, pos)
+            if not v then break end
+            id = v; pos = p2
+        elseif field == 2 and wt == 0 then
+            v, p2 = pb_read_varint(buf, pos)
+            if not v then break end
+            progress = v; pos = p2
+        elseif field == 3 and wt == 0 then
+            v, p2 = pb_read_varint(buf, pos)
+            if not v then break end
+            mode = v; pos = p2
+        elseif field == 4 and wt == 0 then
+            v, p2 = pb_read_varint(buf, pos)
+            if not v then break end
+            fontsize = v; pos = p2
+        elseif field == 5 and wt == 0 then
+            v, p2 = pb_read_varint(buf, pos)
+            if not v then break end
+            color = v; pos = p2
+        elseif field == 7 and wt == 2 then
+            local str
+            str, p2 = pb_read_bytes(buf, pos)
+            if not str then break end
+            content = str; pos = p2
+        elseif field == 9 and wt == 0 then
+            v, p2 = pb_read_varint(buf, pos)
+            if not v then break end
+            f9 = v; pos = p2
+        elseif field == 11 and wt == 0 then
+            v, p2 = pb_read_varint(buf, pos)
+            if not v then break end
+            f11 = v; pos = p2
+        elseif field == 12 and wt == 0 then
+            v, p2 = pb_read_varint(buf, pos)
+            if not v then break end
+            f12 = v; pos = p2
+        else
+            p2 = pb_skip_field(buf, pos, wt)
+            if not p2 then break end
+            pos = p2
+        end
+    end
+    local weight, pool
+    if f9 ~= nil then
+        weight = f9
+        pool = f11 or f12
+    else
+        weight = f11
+        pool = f12
+    end
+    if pool == 2 then return nil end
+    if content == nil or content == "" then return nil end
+    local sz = tonumber(fontsize) or 25
+    if sz <= 0 then sz = 25 end
+    local col = tonumber(color) or 0xFFFFFF
+    if col < 0 then col = 0xFFFFFF end
+    col = col % 0x1000000
+    local t = (tonumber(progress) or 0) / 1000.0
+    if t < 0 then t = 0 end
+    return {
+        id = tonumber(id) or 0,
+        t = t,
+        mode = tonumber(mode) or 1,
+        size = sz,
+        color = col,
+        text = content,
+        weight = tonumber(weight) or 0,
+        pool = tonumber(pool) or 0,
+    }
+end
+
+--- 解码 DmSegMobileReply（field 1 = repeated DanmakuElem）；畸形/截断数据安全返回已解出部分
+function M.parse_seg_protobuf(bin)
+    local out = {}
+    if type(bin) ~= "string" or bin == "" then
+        return out
+    end
+    local pos, len = 1, #bin
+    while pos <= len do
+        local key, p = pb_read_varint(bin, pos)
+        if not key then break end
+        local wt = key % 8
+        local field = math.floor(key / 8)
+        if field == 0 then break end
+        pos = p
+        if field == 1 and wt == 2 then
+            local buf, p2 = pb_read_bytes(bin, pos)
+            if not buf then break end
+            pos = p2
+            local item = pb_decode_elem(buf)
+            if item then out[#out + 1] = item end
+        else
+            local p2 = pb_skip_field(bin, pos, wt)
+            if not p2 then break end
+            pos = p2
+        end
+    end
+    table.sort(out, function(a, b)
+        if a.t == b.t then
+            return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+        end
+        return a.t < b.t
+    end)
+    return out
+end
+
+local function dedupe_items(list)
+    local seen = {}
+    local out = {}
+    for _, it in ipairs(list or {}) do
+        if type(it) == "table" then
+            local t = tonumber(it.t) or 0
+            local mode = tonumber(it.mode) or 1
+            local text = tostring(it.text or "")
+            local key
+            if type(it.id) == "number" and it.id ~= 0 then
+                key = string.format("i:%.0f|%.3f|%d|%s", it.id, t, mode, text)
+            else
+                key = string.format("k:%.3f|%d|%s", t, mode, text)
+            end
+            if not seen[key] then
+                seen[key] = true
+                out[#out + 1] = it
+            end
+        end
+    end
+    table.sort(out, function(a, b)
+        local ta, tb = tonumber(a.t) or 0, tonumber(b.t) or 0
+        if ta == tb then
+            return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+        end
+        return ta < tb
+    end)
+    return out
+end
+
+-- ---------------------------------------------------------------- curl 配置
+
+local curl_cookie_cfg_seq = 400000
+
+local function curl_cookie_cfg_dir()
+    local d = os.getenv("TEMP")
+    if type(d) ~= "string" or d == "" then
+        d = os.getenv("TMP")
+    end
+    if type(d) == "string" and d ~= "" then
+        return d
+    end
+    local ok, p = pcall(mp.command_native, { "expand-path", "~~/cache" })
+    if ok and type(p) == "string" and p ~= "" then
+        return p
+    end
+    return "."
+end
+
+local function curl_cookie_cfg_escape(s)
+    local v = tostring(s or ""):gsub("[\r\n]", "")
+    v = v:gsub("\\", "\\\\"):gsub('"', '\\"')
+    return v
+end
+
+--- 写 curl '-K <path>' 临时配置文件；优先复用 bili_auth 实现，失败时本地兜底
+local function make_curl_cookie_cfg(cookie)
+    if type(cookie) ~= "string" or cookie == "" then
+        return nil
+    end
+    local ok_ba, ba = pcall(require, "services.bili_auth")
+    if ok_ba and type(ba) == "table" and type(ba.make_curl_cookie_cfg) == "function" then
+        local ok_m, p = pcall(ba.make_curl_cookie_cfg, cookie)
+        if ok_m and type(p) == "string" and p ~= "" then
+            return p
+        end
+    end
+    local dir = curl_cookie_cfg_dir()
+    if dir:sub(-1) == "\\" or dir:sub(-1) == "/" then
+        dir = dir:sub(1, -2)
+    end
+    curl_cookie_cfg_seq = curl_cookie_cfg_seq + 1
+    local pid = 0
+    local ok_p, v = pcall(mp.get_property_number, "pid")
+    if ok_p and type(v) == "number" then pid = v end
+    local path = dir .. "\\lg_bili_ck_" .. tostring(pid) .. "_" .. tostring(os.time())
+        .. "_" .. tostring(curl_cookie_cfg_seq) .. ".cfg"
+    local f = io.open(path, "wb")
+    if not f then
+        return nil
+    end
+    local ok_w = f:write('header = "Cookie: ' .. curl_cookie_cfg_escape(cookie) .. '"\n')
+    f:close()
+    if not ok_w then
+        pcall(os.remove, path)
+        return nil
+    end
+    return path
+end
+
+local function cleanup_curl_cookie_cfg(path)
+    if type(path) ~= "string" or path == "" then
+        return
+    end
+    local ok_ba, ba = pcall(require, "services.bili_auth")
+    if ok_ba and type(ba) == "table" and type(ba.cleanup_curl_cookie_cfg) == "function" then
+        pcall(ba.cleanup_curl_cookie_cfg, path)
+        return
+    end
+    pcall(os.remove, path)
+end
+
 local function build_fetch_args(url, opts)
     local args = {
         "curl", "-s", "--compressed", "--max-time", "12",
@@ -1321,102 +1730,282 @@ local function build_fetch_args(url, opts)
         "-H", "Referer: https://www.bilibili.com/",
         "-H", "Origin: https://www.bilibili.com",
     }
-    local stdin_data = nil
-    if opts and type(opts.cookie_header) == "string" and opts.cookie_header ~= "" then
-        local esc = opts.cookie_header:gsub("[\r\n]", "")
-        esc = esc:gsub("\\", "\\\\")
-        esc = esc:gsub('"', '\\"')
+    local cookie = nil
+    if type(opts) == "table" then
+        if type(opts.cookie) == "string" and opts.cookie ~= "" then
+            cookie = opts.cookie
+        elseif type(opts.cookie_header) == "string" and opts.cookie_header ~= "" then
+            cookie = opts.cookie_header
+        end
+    end
+    local cfg_path = make_curl_cookie_cfg(cookie)
+    if cfg_path ~= nil then
         args[#args + 1] = "-K"
-        args[#args + 1] = "-"
-        stdin_data = 'header = "Cookie: ' .. esc .. '"\n'
+        args[#args + 1] = cfg_path
     end
     args[#args + 1] = url
-    return args, stdin_data
+    return args, cfg_path
 end
 
---- 异步拉取弹幕 XML（curl --compressed 负责 deflate）；主接口失败自动回落一次
+--- 异步拉取弹幕：优先桌面 Web Protobuf 分段接口（seg.so），全部失败/0 条静默回落 XML。
+--- cb(items, err)；items 表附带 _source = "seg.so"|"xml"、_segs、_raw 便于诊断。
 function M.fetch(cid, cb, opts)
-    if cid == nil or tostring(cid) == "" then
+    local function fmt_int_id(v)
+        if type(v) == "number" then
+            if v ~= v or v == math.huge or v == -math.huge then return "" end
+            return string.format("%.0f", v)
+        end
+        local s = tostring(v or "")
+        local n = tonumber(s)
+        if n and s:find("[eE]") then
+            return string.format("%.0f", n)
+        end
+        return s
+    end
+    cid = fmt_int_id(cid)
+    if cid == "" then
         if cb then cb(nil, "no-cid") end
         return false
     end
-    cid = tostring(cid)
-    local urls = {
-        "https://api.bilibili.com/x/v1/dm/list.so?oid=" .. cid,
-        "https://comment.bilibili.com/" .. cid .. ".xml",
-    }
-    local idx = 1
+    opts = type(opts) == "table" and opts or {}
+    local aid = opts.aid
+    if aid ~= nil then
+        aid = fmt_int_id(aid)
+        if aid == "" then aid = nil end
+    end
+    local duration = tonumber(opts.duration) or 0
+    local cookie = nil
+    if type(opts.cookie) == "string" and opts.cookie ~= "" then
+        cookie = opts.cookie
+    elseif type(opts.cookie_header) == "string" and opts.cookie_header ~= "" then
+        cookie = opts.cookie_header
+    end
+
     local finished = false
     local cancelled = false
-    local handle = nil
+    local handles = {}
     local timer = nil
 
-    local function finish(xml, err)
+    local function cleanup_entry(e)
+        if type(e) == "table" and e.cfg_path ~= nil then
+            local p = e.cfg_path
+            e.cfg_path = nil
+            cleanup_curl_cookie_cfg(p)
+        end
+    end
+
+    local function abort_all()
+        local hs = {}
+        local entries = {}
+        for h, e in pairs(handles) do
+            hs[#hs + 1] = h
+            if type(e) == "table" then entries[#entries + 1] = e end
+        end
+        handles = {}
+        for _, h in ipairs(hs) do
+            pcall(mp.abort_async_command, h)
+        end
+        for _, e in ipairs(entries) do
+            cleanup_entry(e)
+        end
+    end
+
+    local function finish(items, err)
         if finished then return end
         finished = true
         if timer then
             pcall(function() timer:kill() end)
             timer = nil
         end
-        if cb then cb(xml, err) end
+        abort_all()
+        local src, segs, raw = "none", 0, 0
+        if type(items) == "table" then
+            src = tostring(items._source or "none")
+            segs = tonumber(items._segs) or 0
+            raw = tonumber(items._raw) or #items
+        end
+        info_log("[danmaku] fetch source=%s segs=%d raw=%d", src, segs, raw)
+        if cb then cb(items, err) end
     end
 
-    local function abort_handle()
-        if handle ~= nil then
-            local h = handle
-            handle = nil
-            pcall(mp.abort_async_command, h)
-        end
-    end
-
-    local function try_next(last_err)
-        if finished or cancelled then return end
-        local url = urls[idx]
-        if not url then
-            finish(nil, last_err or "empty")
-            return
-        end
-        idx = idx + 1
-        local args, stdin_data = build_fetch_args(url, opts)
+    local function spawn_curl(url, done)
+        if finished or cancelled then return false end
+        local args, cfg_path = build_fetch_args(url, { cookie = cookie })
         local cmd = {
             name = "subprocess", playback_only = false,
             capture_stdout = true, capture_stderr = true,
             args = args,
         }
-        if stdin_data ~= nil then
-            cmd.stdin_data = stdin_data
-        end
+        local entry = { cfg_path = cfg_path }
         local ok, h = pcall(mp.command_native_async, cmd, function(success, res)
+            cleanup_entry(entry)
             if finished or cancelled then return end
-            handle = nil
-            local out = (success and type(res) == "table") and tostring(res.stdout or "") or nil
-            if valid_danmaku_xml(out) then
-                finish(out, nil)
-            else
-                try_next((out and out ~= "") and "invalid" or "fetch-failed")
+            if entry.h ~= nil then
+                handles[entry.h] = nil
+                entry.h = nil
             end
+            local body = nil
+            if success and type(res) == "table" then
+                local raw = tostring(res.stdout or "")
+                if raw ~= "" then body = raw end
+            end
+            done(body)
         end)
         if not ok or not h then
-            finish(nil, "spawn-failed")
-            return
+            cleanup_entry(entry)
+            done(nil)
+            return false
         end
+        entry.h = h
         if finished or cancelled then
+            cleanup_entry(entry)
             pcall(mp.abort_async_command, h)
-            return
+            return false
         end
-        handle = h
+        handles[h] = entry
+        return true
+    end
+
+    local function fallback_xml()
+        if finished or cancelled then return end
+        local urls = {
+            "https://api.bilibili.com/x/v1/dm/list.so?oid=" .. cid,
+            "https://comment.bilibili.com/" .. cid .. ".xml",
+        }
+        local uidx = 1
+        local function try_next(last_err)
+            if finished or cancelled then return end
+            local url = urls[uidx]
+            if not url then
+                finish(nil, last_err or "empty")
+                return
+            end
+            uidx = uidx + 1
+            spawn_curl(url, function(body)
+                if finished or cancelled then return end
+                if body and valid_danmaku_xml(body) then
+                    local items = M.parse_xml(body)
+                    items._source = "xml"
+                    items._segs = 0
+                    items._raw = #items
+                    finish(items, nil)
+                else
+                    try_next((body and body ~= "") and "invalid" or "fetch-failed")
+                end
+            end)
+        end
+        try_next()
+    end
+
+    local collected = {}
+    local raw_total = 0
+    local segs_ok = 0
+
+    local function merge_and_finish()
+        if finished or cancelled then return end
+        local merged = dedupe_items(collected)
+        if #merged > 0 then
+            merged._source = "seg.so"
+            merged._segs = segs_ok
+            merged._raw = raw_total
+            finish(merged, nil)
+        else
+            fallback_xml()
+        end
+    end
+
+    local seg_base = "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=" .. cid
+    if aid ~= nil then
+        seg_base = seg_base .. "&pid=" .. tostring(aid)
+    end
+
+    local function fetch_seg(idx, done)
+        local url = seg_base .. "&segment_index=" .. tostring(idx)
+        spawn_curl(url, function(body)
+            if finished or cancelled then return end
+            if not body then
+                done(nil, 0)
+                return
+            end
+            local items = M.parse_seg_protobuf(body)
+            done(items, #items)
+        end)
     end
 
     if type(mp) == "table" and type(mp.add_timeout) == "function" then
-        local ok_t, t = pcall(mp.add_timeout, 25, function()
+        local ok_t, t = pcall(mp.add_timeout, 45, function()
             if finished or cancelled then return end
-            abort_handle()
+            abort_all()
             finish(nil, "timeout")
         end)
         if ok_t and t then timer = t end
     end
 
-    try_next()
+    local segs = 0
+    if duration > 0 then
+        segs = math.ceil(duration / 360)
+        if segs < 1 then segs = 1 end
+        if segs > 12 then segs = 12 end
+    end
+
+    if segs > 0 then
+        -- 已知时长：最多 4 并发，按索引分批拉完 segs 段
+        local next_idx = 1
+        local in_flight = 0
+        local completed = 0
+        local function pump()
+            while in_flight < 4 and next_idx <= segs and not finished and not cancelled do
+                local idx = next_idx
+                next_idx = next_idx + 1
+                in_flight = in_flight + 1
+                fetch_seg(idx, function(items, cnt)
+                    if finished or cancelled then return end
+                    in_flight = in_flight - 1
+                    completed = completed + 1
+                    if items and cnt and cnt > 0 then
+                        segs_ok = segs_ok + 1
+                        raw_total = raw_total + cnt
+                        for _, it in ipairs(items) do collected[#collected + 1] = it end
+                    end
+                    if completed >= segs then
+                        merge_and_finish()
+                    else
+                        pump()
+                    end
+                end)
+            end
+        end
+        pump()
+    else
+        -- 未知时长：先拉第 1 段，非空且 >=200 条才按序继续，最多 4 段；空段/失败立即停止
+        local idx = 1
+        local function probe()
+            if finished or cancelled then return end
+            if idx > 4 then
+                merge_and_finish()
+                return
+            end
+            local cur = idx
+            fetch_seg(cur, function(items, cnt)
+                if finished or cancelled then return end
+                if items and cnt and cnt > 0 then
+                    segs_ok = segs_ok + 1
+                    raw_total = raw_total + cnt
+                    for _, it in ipairs(items) do collected[#collected + 1] = it end
+                    if cnt >= 200 and cur < 4 then
+                        idx = cur + 1
+                        probe()
+                    else
+                        merge_and_finish()
+                    end
+                else
+                    merge_and_finish()
+                end
+            end)
+        end
+        probe()
+    end
+
     if finished and timer then
         pcall(function() timer:kill() end)
         timer = nil
@@ -1429,7 +2018,7 @@ function M.fetch(cid, cb, opts)
             pcall(function() timer:kill() end)
             timer = nil
         end
-        abort_handle()
+        abort_all()
     end
 end
 

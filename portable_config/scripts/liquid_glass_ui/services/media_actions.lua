@@ -976,8 +976,24 @@ function A:apply_typography()
     if type(theme) == "table" and type(theme.apply_typography) == "function" then
         pcall(theme.apply_typography, font, sz, cs)
     end
-    pcall(mp.set_property, "osd-font", (font ~= "" and font) or "HarmonyOS Sans SC")
-    pcall(mp.set_property_number, "osd-font-size", math.floor(26 * (sz / 14.0) + 0.5))
+    local target_font = (font ~= "" and font) or "HarmonyOS Sans SC"
+    local target_size = math.floor(26 * (sz / 14.0) + 0.5)
+    local cur_font = nil
+    local ok_f, vf = pcall(mp.get_property, "osd-font")
+    if ok_f then
+        cur_font = vf
+    end
+    if type(cur_font) ~= "string" or cur_font ~= target_font then
+        pcall(mp.set_property, "osd-font", target_font)
+    end
+    local cur_size = nil
+    local ok_s, vs = pcall(mp.get_property_number, "osd-font-size")
+    if ok_s then
+        cur_size = tonumber(vs)
+    end
+    if cur_size == nil or math.abs(cur_size - target_size) > 0.001 then
+        pcall(mp.set_property_number, "osd-font-size", target_size)
+    end
 end
 
 function A:set_ui_font(font, silent)

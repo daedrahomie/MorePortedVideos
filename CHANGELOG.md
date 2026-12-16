@@ -4,6 +4,41 @@ All notable changes to LiquidGlass-MPV are recorded in this file.
 
 The project follows semantic versioning for Git tags (`vMAJOR.MINOR.PATCH`).
 
+## [1.0.3] - 2026-12-17
+
+### Added
+
+- Startup Liquid Glass loading screen (`views/loading.lua`) with Gaussian-blurred
+  aurora glow, orbiting ring indicator, staged progress bar, and smooth
+  cross-layer fade-out into the welcome view or directly launched media.
+- Staged non-blocking startup initialization (`boot` slices) to reduce initial
+  UI stall and avoid redundant `libass` font reloads and boot-time shader cache
+  flushes.
+- Bilibili Desktop Web Protobuf segmented danmaku loader
+  (`x/v2/dm/web/seg.so`) with automatic XML fallback.
+
+### Changed
+
+- Calibrated Bilibili danmaku rendering for desktop viewing: font-scaled thin
+  outline with subtle drop shadow, relaxed 12s scroll baseline, 85% screen area
+  with tighter lane spacing, and density-driven controlled multi-layer overflow.
+- Upgraded Bilibili PGC playback resolution to prefer `/pgc/player/web/v2/playurl`
+  (with `buvid3`/`b_nut` and `Origin` headers and v1 fallback), avoided `mcdn`
+  nodes when cleaner CDN URLs are available, and taught `yt-dlp` fallback format
+  selection to respect Bilibili `qn`.
+
+### Fixed
+
+- Fixed Bilibili authentication and VIP quality switching failures on Windows
+  caused by `mpv` subprocess `stdin_data` not reaching `curl -K -`: all 6
+  Bilibili service modules now pass cookies via immediately-cleaned temporary
+  `-K` config files (also preventing raw cookie logging in `lg_last_run.log`).
+- Fixed Bilibili login state handling (`code=-101` invalidation, VIP detection,
+  pending VIP quality preservation across login, actual `qn` write-back, and
+  honest downgrade notices) and omitted `try_look=1` on authenticated requests.
+- Fixed LuaJIT scientific notation formatting for 15-digit Bilibili `aid` IDs
+  when querying `seg.so` danmaku and VOD endpoints.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

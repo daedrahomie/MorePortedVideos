@@ -25,6 +25,38 @@ local utils = require("mp.utils")
 
 local M = {}
 
+local ok_msg, msg = pcall(require, "mp.msg")
+
+local function log_info(...)
+    if ok_msg and type(msg) == "table" and type(msg.info) == "function" then
+        pcall(msg.info, ...)
+    end
+end
+
+local function log_warn(...)
+    if ok_msg and type(msg) == "table" and type(msg.warn) == "function" then
+        pcall(msg.warn, ...)
+    end
+end
+
+--- 读取 bili_auth 的认证版本号（用于缓存 key 隔离不同账号/认证状态）
+local function get_auth_version()
+    local ba = package.loaded and package.loaded["services.bili_auth"]
+    if not ba then
+        local ok, mod = pcall(require, "services.bili_auth")
+        if ok and type(mod) == "table" then
+            ba = mod
+        end
+    end
+    if type(ba) == "table" and type(ba.auth_version) == "function" then
+        local okv, v = pcall(ba.auth_version)
+        if okv and type(v) == "number" then
+            return v
+        end
+    end
+    return 0
+end
+
 local CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 local DEFAULT_REFERER = "https://www.bilibili.com/"
 local CURL_TIMEOUT = 12
@@ -327,15 +359,21 @@ local function url_score(u)
         or h:find("szbdyd%.com$") ~= nil
         or h:find("pcdn", 1, true) ~= nil
         or h:match("^xy%d+x%d+x%d+x%d+xy") ~= nil
-    local is_mcdn = h:find("%.mcdn%.bilivideo%.") ~= nil or h:find("mcdn", 1, true) ~= nil
+    local is_mcdn = h:find("%.mcdn%.bilivideo%.") ~= nil
+        or h:find("^mcdn", 1, true) ~= nil
+        or h:find("mcdn", 1, true) ~= nil
 
     if not is_pcdn_host and not is_mcdn then
-        if h:match("^upos%-") or h:match("^cn%-.*%.bilivideo%.com$") then
+        if h:match("^upos%-") then
+            return 4
+        end
+        if h:match("^cn%-.*%.bilivideo%.com$") then
             return 3
         end
         if h:match("%.bilivideo%.com$") or h:match("%.bilivideo%.cn$") then
             return 2
         end
+        return 2
     end
     if is_mcdn then
         return 1
@@ -561,6 +599,16 @@ function M.parse_playurl(obj, req_qn)
         end
     end
 
+    local available_qns = {}
+    for q in pairs(avail) do
+        available_qns[#available_qns + 1] = q
+    end
+    table.sort(available_qns, function(a, b)
+        return a > b
+    end)
+    local req_num = tonum(req_qn)
+    local is_preview = (tonum(r.is_preview) == 1) or (tonum(obj.is_preview) == 1)
+
     local qualities = {}
     local seen_q = {}
     local function push_quality(q, desc)
@@ -728,6 +776,10 @@ function M.parse_playurl(obj, req_qn)
             qualities = qualities,
             has_dolby_audio = has_dolby_audio,
             has_hires_audio = has_hires_audio,
+            requested_qn = req_num,
+            downgraded = (req_num ~= nil and tonum(sel_qn) ~= req_num),
+            available_qns = available_qns,
+            is_preview = is_preview,
         }
     end
 
@@ -774,6 +826,10 @@ function M.parse_playurl(obj, req_qn)
             qualities = qualities,
             has_dolby_audio = false,
             has_hires_audio = false,
+            requested_qn = req_num,
+            downgraded = (req_num ~= nil and tonum(q) ~= req_num),
+            available_qns = available_qns,
+            is_preview = is_preview,
         }
     end
 
@@ -812,6 +868,133 @@ local function cache_put(tbl, key, data)
     end
 end
 
+--- 响应 dash.video / durl 实际包含的最高 qn（不盲信请求值）
+local function max_avail_qn_of(play_json)
+    if type(play_json) ~= "table" then
+        return 0
+    end
+    local r = play_json
+    if type(r.data) == "table" then
+        r = r.data
+    elseif type(r.result) == "table" then
+        r = r.result
+    end
+    local dash = type(r.dash) == "table" and r.dash or nil
+    local vids = dash and type(dash.video) == "table" and dash.video or nil
+    local max = nil
+    if vids then
+        for _, v in ipairs(vids) do
+            if type(v) == "table" then
+                local q = tonum(v.id)
+                if q and (max == nil or q > max) then
+                    max = q
+                end
+            end
+        end
+    end
+    if max == nil and type(r.durl) == "table" and #r.durl > 0 then
+        local q = tonum(r.quality)
+        if q then
+            max = q
+        end
+    end
+    return max or 0
+end
+
+--- 写播放缓存：记录实际可用最高清晰度与请求值；降级响应不得覆盖更优缓存
+local function cache_put_play(key, play_json, req_qn)
+    if type(key) ~= "string" or key == "" or type(play_json) ~= "table" then
+        return
+    end
+    local new_max = max_avail_qn_of(play_json)
+    local old = cache_get(play_cache, key, PLAY_CACHE_TTL)
+    if type(old) == "table" then
+        local old_max = tonum(old.avail_max_qn) or 0
+        if new_max < old_max then
+            return
+        end
+    end
+    cache_put(play_cache, key, {
+        json = play_json,
+        avail_max_qn = new_max,
+        requested_qn = tonum(req_qn),
+    })
+end
+
+-- ---------------------------------------------------------------- curl 配置
+
+local curl_cookie_cfg_seq = 100000
+
+local function curl_cookie_cfg_dir()
+    local d = os.getenv("TEMP")
+    if type(d) ~= "string" or d == "" then
+        d = os.getenv("TMP")
+    end
+    if type(d) == "string" and d ~= "" then
+        return d
+    end
+    local ok, p = pcall(mp.command_native, { "expand-path", "~~/cache" })
+    if ok and type(p) == "string" and p ~= "" then
+        return p
+    end
+    return "."
+end
+
+local function curl_cookie_cfg_escape(s)
+    local v = tostring(s or ""):gsub("[\r\n]", "")
+    v = v:gsub("\\", "\\\\"):gsub('"', '\\"')
+    return v
+end
+
+--- 写 curl '-K <path>' 临时配置文件；优先复用 bili_auth 实现，失败时本地兜底
+local function make_curl_cookie_cfg(cookie)
+    if type(cookie) ~= "string" or cookie == "" then
+        return nil
+    end
+    local ok_ba, ba = pcall(require, "services.bili_auth")
+    if ok_ba and type(ba) == "table" and type(ba.make_curl_cookie_cfg) == "function" then
+        local ok_m, p = pcall(ba.make_curl_cookie_cfg, cookie)
+        if ok_m and type(p) == "string" and p ~= "" then
+            return p
+        end
+    end
+    local dir = curl_cookie_cfg_dir()
+    if dir:sub(-1) == "\\" or dir:sub(-1) == "/" then
+        dir = dir:sub(1, -2)
+    end
+    curl_cookie_cfg_seq = curl_cookie_cfg_seq + 1
+    local pid = 0
+    local ok_p, v = pcall(mp.get_property_number, "pid")
+    if ok_p and type(v) == "number" then pid = v end
+    local path = dir .. "\\lg_bili_ck_" .. tostring(pid) .. "_" .. tostring(os.time())
+        .. "_" .. tostring(curl_cookie_cfg_seq) .. ".cfg"
+    local f = io.open(path, "wb")
+    if not f then
+        log_warn("[bili_vod] cookie-cfg: open-failed path=" .. tostring(path))
+        return nil
+    end
+    local ok_w = f:write('header = "Cookie: ' .. curl_cookie_cfg_escape(cookie) .. '"\n')
+    f:close()
+    if not ok_w then
+        pcall(os.remove, path)
+        log_warn("[bili_vod] cookie-cfg: write-failed path=" .. tostring(path))
+        return nil
+    end
+    return path
+end
+
+local function cleanup_curl_cookie_cfg(path)
+    if type(path) ~= "string" or path == "" then
+        return
+    end
+    local ok_ba, ba = pcall(require, "services.bili_auth")
+    if ok_ba and type(ba) == "table" and type(ba.cleanup_curl_cookie_cfg) == "function" then
+        pcall(ba.cleanup_curl_cookie_cfg, path)
+        return
+    end
+    pcall(os.remove, path)
+end
+
 local function run_curl(url, referer, cookie, cb)
     local args = {
         "curl", "-s", "--compressed", "--max-time", tostring(CURL_TIMEOUT),
@@ -820,18 +1003,21 @@ local function run_curl(url, referer, cookie, cb)
         "-H", "Referer: " .. tostring(referer or DEFAULT_REFERER),
         "-H", "Origin: https://www.bilibili.com",
     }
-    local stdin_data = nil
-    if type(cookie) == "string" and cookie ~= "" then
+    local cfg_path = make_curl_cookie_cfg(cookie)
+    if cfg_path ~= nil then
         args[#args + 1] = "-K"
-        args[#args + 1] = "-"
-        local esc = cookie:gsub("[\r\n]", "")
-        esc = esc:gsub("\\", "\\\\")
-        esc = esc:gsub('"', '\\"')
-        stdin_data = 'header = "Cookie: ' .. esc .. '"\n'
+        args[#args + 1] = cfg_path
     end
     args[#args + 1] = url
 
     local finished = false
+    local function cleanup_cfg()
+        if cfg_path ~= nil then
+            local p = cfg_path
+            cfg_path = nil
+            cleanup_curl_cookie_cfg(p)
+        end
+    end
     local function finish(data, err)
         if finished then return end
         finished = true
@@ -843,10 +1029,8 @@ local function run_curl(url, referer, cookie, cb)
         capture_stdout = true, capture_stderr = true,
         args = args,
     }
-    if stdin_data ~= nil then
-        cmd.stdin_data = stdin_data
-    end
     local ok, handle = pcall(mp.command_native_async, cmd, function(success, res)
+        cleanup_cfg()
         if finished then return end
         if not success or type(res) ~= "table" then
             finish(nil, "curl-failed")
@@ -861,23 +1045,33 @@ local function run_curl(url, referer, cookie, cb)
     end)
 
     if not ok or handle == nil then
+        cleanup_cfg()
         finish(nil, "spawn-failed")
         return nil
     end
 
     local function cancel()
-        if finished then return end
+        if finished then
+            cleanup_cfg()
+            return
+        end
         finished = true
         if handle ~= nil then
-            pcall(mp.abort_async_command, handle)
+            local h0 = handle
+            handle = nil
+            pcall(mp.abort_async_command, h0)
         end
+        cleanup_cfg()
     end
 
     mp.add_timeout(CURL_TIMEOUT + 4, function()
         if finished then return end
         if handle ~= nil then
-            pcall(mp.abort_async_command, handle)
+            local h0 = handle
+            handle = nil
+            pcall(mp.abort_async_command, h0)
         end
+        cleanup_cfg()
         finish(nil, "timeout")
     end)
     return cancel
@@ -1010,6 +1204,7 @@ function M.resolve(parsed, req_qn, cb)
     local page_num = math.max(1, math.floor(tonum(parsed and parsed.p) or 1))
     local user_cookie = get_cookie()
     local auth_tag = (type(user_cookie) == "string" and user_cookie ~= "") and "1" or "0"
+    local auth_ver = get_auth_version()
     local qnum = tonum(req_qn) or 127
 
     local cached_raw_view = cache_get(view_cache, id_key, VIEW_CACHE_TTL)
@@ -1034,9 +1229,13 @@ function M.resolve(parsed, req_qn, cb)
             return
         end
 
-        local video_id = view.bvid or (view.aid and ("av" .. tostring(view.aid)) or parsed.id)
+        local function fmt_id(v)
+            if type(v) == "number" then return string.format("%.0f", v) end
+            return tostring(v or "")
+        end
+        local video_id = view.bvid or (view.aid and ("av" .. fmt_id(view.aid)) or parsed.id)
         local referer = "https://www.bilibili.com/video/" .. tostring(video_id) .. "/"
-        local pkey = id_key .. ":" .. tostring(view.cid) .. ":" .. auth_tag
+        local pkey = id_key .. ":" .. fmt_id(view.cid) .. ":" .. auth_tag .. ":v" .. tostring(auth_ver)
 
         local function finish_with_play_json(play_json)
             if cancelled then return end
@@ -1045,6 +1244,11 @@ function M.resolve(parsed, req_qn, cb)
                 cb(nil, perr or "play-parse-failed")
                 return
             end
+            log_info(string.format(
+                "[bili_vod] resolved bvid=%s req_qn=%s actual_qn=%s downgraded=%s auth=%s avail=[%s]",
+                tostring(view.bvid or video_id), tostring(play.requested_qn), tostring(play.qn),
+                tostring(play.downgraded == true), auth_tag,
+                table.concat(play.available_qns or {}, ",")))
             cb({
                 video_url = play.video_url,
                 audio_url = play.audio_url,
@@ -1065,6 +1269,10 @@ function M.resolve(parsed, req_qn, cb)
                 bvid = view.bvid,
                 duration = view.duration,
                 referer = referer,
+                requested_qn = play.requested_qn,
+                downgraded = play.downgraded,
+                available_qns = play.available_qns,
+                is_preview = play.is_preview,
             }, nil)
         end
 
@@ -1076,14 +1284,14 @@ function M.resolve(parsed, req_qn, cb)
             local hit_ok = true
             if req_num then
                 local test_play = M.parse_playurl(cached_play.json, req_num)
-                if not test_play or tonum(test_play.qn) ~= req_num then
+                if not test_play or test_play.downgraded or tonum(test_play.qn) ~= req_num then
                     hit_ok = false
                 end
             else
                 -- 默认/“best”请求必须只有在缓存是按最高画质请求时才复用，
                 -- 避免先前 qn=32 的低画质缓存污染后续 best 请求。
-                local max_req_qn = tonum(cached_play.max_req_qn) or 0
-                if max_req_qn < 127 then
+                local cached_req = tonum(cached_play.requested_qn)
+                if cached_req ~= nil and cached_req < 127 then
                     hit_ok = false
                 end
             end
@@ -1097,14 +1305,19 @@ function M.resolve(parsed, req_qn, cb)
             if cancelled then return end
             local ts = os.time()
             local cookie_hdr = build_cookie(user_cookie, buvid3, ts)
+            local try_look = not (type(user_cookie) == "string" and user_cookie ~= "")
 
-            local function fallback_legacy_playurl()
-                local q_param = view.bvid and ("bvid=" .. view.bvid) or ("aid=" .. tostring(view.aid))
+            local function fallback_legacy_playurl(reason)
+                if reason then
+                    log_warn("[bili_vod] wbi->legacy reason=" .. tostring(reason))
+                end
+                local q_param = view.bvid and ("bvid=" .. view.bvid) or ("aid=" .. fmt_id(view.aid))
                 local legacy_url = "https://api.bilibili.com/x/player/playurl?" .. q_param
-                    .. "&cid=" .. tostring(view.cid)
+                    .. "&cid=" .. fmt_id(view.cid)
                     .. "&qn=" .. tostring(qnum)
                     .. "&fnval=" .. tostring(FNVAL_FULL)
-                    .. "&fnver=0&fourk=1&try_look=1"
+                    .. "&fnver=0&fourk=1"
+                    .. (try_look and "&try_look=1" or "")
                 local legacy_cancel = run_curl(legacy_url, referer, cookie_hdr, function(ljson, lerr)
                     if cancelled then return end
                     if not ljson then
@@ -1115,7 +1328,7 @@ function M.resolve(parsed, req_qn, cb)
                         cb(nil, err_text(ljson))
                         return
                     end
-                    cache_put(play_cache, pkey, { json = ljson, max_req_qn = qnum, at = os.time() })
+                    cache_put_play(pkey, ljson, req_qn)
                     finish_with_play_json(ljson)
                 end)
                 track(legacy_cancel)
@@ -1128,36 +1341,45 @@ function M.resolve(parsed, req_qn, cb)
                     fnval = tostring(FNVAL_FULL),
                     fnver = "0",
                     fourk = "1",
-                    try_look = "1",
+                    web_location = "1315873",
                     dm_img_list = "[]",
                     dm_img_str = DM_IMG_STR,
                     dm_cover_img_str = DM_COVER_IMG_STR,
                     dm_img_inter = DM_IMG_INTER,
                 }
+                if try_look then
+                    params.try_look = "1"
+                end
                 if view.bvid then
                     params.bvid = view.bvid
                 elseif view.aid then
-                    params.avid = tostring(view.aid)
+                    params.avid = fmt_id(view.aid)
                 else
-                    params.avid = tostring(aid)
+                    params.avid = fmt_id(aid)
                 end
                 local qs = M._wbi_sign(params, img_key, sub_key, ts)
                 local wbi_url = "https://api.bilibili.com/x/player/wbi/playurl?" .. qs
-                local wbi_cancel = run_curl(wbi_url, referer, cookie_hdr, function(wjson)
+                local wbi_cancel = run_curl(wbi_url, referer, cookie_hdr, function(wjson, werr)
                     if cancelled then return end
                     if type(wjson) == "table" and (wjson.code == nil or tonum(wjson.code) == 0) then
                         local ok_play = M.parse_playurl(wjson, req_qn)
                         if ok_play then
-                            cache_put(play_cache, pkey, { json = wjson, max_req_qn = qnum, at = os.time() })
+                            cache_put_play(pkey, wjson, req_qn)
                             finish_with_play_json(wjson)
                             return
                         end
+                        fallback_legacy_playurl("parse-no-stream")
+                        return
                     end
-                    fallback_legacy_playurl()
+                    if type(wjson) ~= "table" then
+                        fallback_legacy_playurl("curl-" .. tostring(werr or "failed"))
+                    else
+                        fallback_legacy_playurl("code=" .. tostring(wjson.code))
+                    end
                 end)
                 track(wbi_cancel)
             else
-                fallback_legacy_playurl()
+                fallback_legacy_playurl("no-wbi-key")
             end
         end)
     end

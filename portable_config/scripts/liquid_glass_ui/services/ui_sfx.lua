@@ -553,6 +553,7 @@ local function is_noise_region(id)
     if id:sub(-3) == "_bg" then return true end
     if id:sub(1, 16) == "lg_menu_blocker" then return true end
     if id == "lg_shortcut_blocker" then return true end
+    if id == "lg_startup_blocker" then return true end
     return false
 end
 

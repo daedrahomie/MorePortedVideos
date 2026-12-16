@@ -20,7 +20,14 @@
       M.logout()              -> 清登录态（clear 的语义别名）
       M.logged_in()           -> bool
       M.account_info()        -> { uname, mid, vip, vip_label } | nil
+      M.auth_state()          -> "none"|"pending"|"ok"|"invalid"|"net_error"
+      M.auth_version()        -> number（每次 save/logout 或进入 ok/invalid 时递增）
+      M.has_stored_cookie()   -> bool（磁盘存在非空 SESSDATA）
+      M.is_verified()         -> auth_state == "ok"
+      M.is_vip()              -> auth_state == "ok" 且账号缓存 vip == true
       M.verify(cb)            -> 用 nav 接口确认登录态；cb(ok, uname, info)
+      M.make_curl_cookie_cfg(cookie_header) -> 写临时 curl -K 配置文件，返回路径 | nil
+      M.cleanup_curl_cookie_cfg(path)       -> 删除临时配置文件（幂等）
       M.login(cb)             -> 外部登录弹窗；cb(ok, info)
 ]]
 
@@ -199,6 +206,9 @@ local cookie_header_cache = nil
 local cookie_header_cache_at = 0
 local account_cache = nil
 local login_seq = 0
+-- 认证状态机：nil 表示尚未从磁盘推导（首次 auth_state() 时按磁盘内容归一）
+local current_auth_state = nil   -- "none" | "pending" | "ok" | "invalid" | "net_error"
+local auth_version_num = 1
 
 local COOKIE_ORDER = {
     "SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5",
@@ -213,6 +223,21 @@ end
 local function invalidate_cookie_header_cache()
     cookie_header_cache = nil
     cookie_header_cache_at = 0
+end
+
+local function bump_auth_version()
+    auth_version_num = auth_version_num + 1
+end
+
+local function set_auth_state(new_state)
+    if current_auth_state == new_state then
+        return
+    end
+    current_auth_state = new_state
+    if new_state == "ok" or new_state == "invalid" then
+        bump_auth_version()
+    end
+    invalidate_cookie_header_cache()
 end
 
 local function copy_file(src_path, dst_path)
@@ -298,6 +323,8 @@ function M.save(cookie_text)
 
     invalidate_cookie_header_cache()
     account_cache = nil
+    current_auth_state = "pending"
+    bump_auth_version()
     log_info("[bili_auth] save: ok encrypted_len=" .. tostring(#enc))
     return true
 end
@@ -346,6 +373,8 @@ function M.clear()
     M.cleanup_temp()
     invalidate_cookie_header_cache()
     account_cache = nil
+    current_auth_state = "none"
+    bump_auth_version()
     return true
 end
 
@@ -431,6 +460,41 @@ local function list_keys(c)
         return "(none)"
     end
     return table.concat(names, ",")
+end
+
+--- 规范化 SESSDATA：去首尾空白引号，修双重编码 %252C/%252c→%2C，裸逗号→%2C
+--- 只返回布尔标记用于诊断日志，绝不在日志中输出 SESSDATA 值
+local function normalize_sessdata(v)
+    if type(v) ~= "string" then
+        v = tostring(v or "")
+    end
+    v = strip_quotes_only(v)
+    local has_double = (v:find("%252C", 1, true) ~= nil) or (v:find("%252c", 1, true) ~= nil)
+    if has_double then
+        v = v:gsub("%%252C", "%%2C")
+        v = v:gsub("%%252c", "%%2C")
+    end
+    if v:find(",", 1, true) then
+        v = v:gsub(",", "%%2C")
+    end
+    return v, has_double
+end
+
+--- 归一化已解析的 cookie 表（主要针对 SESSDATA），日志只记 keys 与 has_double_enc
+local function finalize_cookies(t)
+    if type(t) ~= "table" then
+        return t
+    end
+    if type(t.SESSDATA) == "string" and t.SESSDATA ~= "" then
+        local before = t.SESSDATA
+        local nv, has_double = normalize_sessdata(t.SESSDATA)
+        t.SESSDATA = nv
+        if has_double or nv ~= before then
+            log_info("[bili_auth] cookie-normalize keys=" .. list_keys(t)
+                .. " has_double_enc=" .. tostring(has_double == true))
+        end
+    end
+    return t
 end
 
 local function split_tabs(line)
@@ -694,7 +758,7 @@ local function parse_cookies(text)
     -- 1/2) JSON 数组 / JSON 对象
     local json_t = try_parse_json_cookie(cleaned)
     if json_t then
-        return json_t
+        return finalize_cookies(json_t)
     end
 
     -- 3) Copy as cURL
@@ -713,7 +777,7 @@ local function parse_cookies(text)
                 t.SESSDATA = b
             end
         end
-        return t
+        return finalize_cookies(t)
     end
 
     -- 5) Netscape 7 列 TSV / 6) DevTools Cookies 表 TSV
@@ -732,7 +796,7 @@ local function parse_cookies(text)
             t.SESSDATA = b
         end
     end
-    return t
+    return finalize_cookies(t)
 end
 
 M._parse_cookies = parse_cookies
@@ -746,7 +810,16 @@ local function build_cookie_header(c)
     for _, name in ipairs(COOKIE_ORDER) do
         local v = c[name]
         if (type(v) == "string" or type(v) == "number") and tostring(v) ~= "" then
-            pair[#pair + 1] = name .. "=" .. tostring(v)
+            local sv = tostring(v)
+            if name == "SESSDATA" then
+                local nv, has_double = normalize_sessdata(sv)
+                sv = nv
+                if has_double then
+                    log_info("[bili_auth] cookie-normalize keys=" .. list_keys(c)
+                        .. " has_double_enc=true")
+                end
+            end
+            pair[#pair + 1] = name .. "=" .. sv
         end
     end
     if #pair == 0 then
@@ -757,7 +830,47 @@ end
 
 M._build_cookie_header = build_cookie_header
 
+function M.auth_version()
+    return auth_version_num
+end
+
+function M.has_stored_cookie()
+    local text = M.load()
+    if type(text) ~= "string" or text == "" then
+        return false
+    end
+    local ok, c = pcall(parse_cookies, text)
+    if not ok or type(c) ~= "table" then
+        return false
+    end
+    return type(c.SESSDATA) == "string" and c.SESSDATA ~= ""
+end
+
+function M.auth_state()
+    if not M.has_stored_cookie() then
+        current_auth_state = "none"
+        return "none"
+    end
+    if current_auth_state == nil or current_auth_state == "none" then
+        current_auth_state = "pending"
+    end
+    return current_auth_state
+end
+
+function M.is_verified()
+    return M.auth_state() == "ok"
+end
+
+function M.is_vip()
+    return M.auth_state() == "ok"
+        and type(account_cache) == "table"
+        and account_cache.vip == true
+end
+
 function M.cookie_file()
+    if M.auth_state() == "invalid" then
+        return nil
+    end
     local text = M.load()
     if not text then
         return nil
@@ -786,21 +899,27 @@ function M.cookie_file()
 end
 
 function M.logged_in()
-    local text = M.load()
-    if not text then
+    if M.auth_state() == "invalid" then
         return false
     end
-    local c = parse_cookies(text)
-    return c.SESSDATA ~= nil and c.SESSDATA ~= ""
+    return M.has_stored_cookie()
 end
 
 function M.cookie_header()
+    if current_auth_state == "invalid" then
+        invalidate_cookie_header_cache()
+        return nil
+    end
     local now = os.time()
     if cookie_header_cache ~= nil and (now - cookie_header_cache_at) < COOKIE_HEADER_TTL then
         if cookie_header_cache == false then
             return nil
         end
         return cookie_header_cache
+    end
+    if M.auth_state() == "invalid" then
+        invalidate_cookie_header_cache()
+        return nil
     end
     local c = parse_cookies(M.load())
     if not c.SESSDATA or c.SESSDATA == "" then
@@ -822,9 +941,11 @@ end
 function M.status()
     local c = parse_cookies(M.load())
     return {
-        logged_in = c.SESSDATA ~= nil and c.SESSDATA ~= "",
+        logged_in = M.logged_in(),
         mid = c.DedeUserID,
         store = store_path(),
+        auth_state = M.auth_state(),
+        auth_ver = auth_version_num,
     }
 end
 
@@ -840,6 +961,74 @@ local function curl_config_escape(s)
     return v
 end
 
+local cookie_cfg_seq = 0
+
+local function curl_cookie_cfg_dir()
+    local d = os.getenv("TEMP")
+    if type(d) ~= "string" or d == "" then
+        d = os.getenv("TMP")
+    end
+    if type(d) == "string" and d ~= "" then
+        return d
+    end
+    local ok, p = pcall(mp.command_native, { "expand-path", "~~/cache" })
+    if ok and type(p) == "string" and p ~= "" then
+        return p
+    end
+    return "."
+end
+
+local function current_mpv_pid()
+    local ok, pid = pcall(mp.get_property_number, "pid")
+    if ok and type(pid) == "number" then
+        return pid
+    end
+    return 0
+end
+
+--- 为 curl '-K <path>' 生成含 Cookie 头的临时配置文件；无 Cookie 返回 nil
+function M.make_curl_cookie_cfg(cookie_header)
+    if type(cookie_header) ~= "string" or cookie_header == "" then
+        return nil
+    end
+    local dir = curl_cookie_cfg_dir()
+    if dir:sub(-1) == "\\" or dir:sub(-1) == "/" then
+        dir = dir:sub(1, -2)
+    end
+    cookie_cfg_seq = cookie_cfg_seq + 1
+    local path = dir .. "\\lg_bili_ck_" .. tostring(current_mpv_pid()) .. "_"
+        .. tostring(os.time()) .. "_" .. tostring(cookie_cfg_seq) .. ".cfg"
+    local f = io.open(path, "wb")
+    if not f then
+        log_warn("[bili_auth] cookie-cfg: open-failed path=" .. tostring(path))
+        return nil
+    end
+    local okw = f:write('header = "Cookie: ' .. curl_config_escape(cookie_header) .. '"\n')
+    f:close()
+    if not okw then
+        pcall(os.remove, path)
+        log_warn("[bili_auth] cookie-cfg: write-failed path=" .. tostring(path))
+        return nil
+    end
+    return path
+end
+
+function M.cleanup_curl_cookie_cfg(path)
+    if type(path) == "string" and path ~= "" then
+        pcall(os.remove, path)
+    end
+end
+
+local function mark_auth_invalid()
+    account_cache = nil
+    invalidate_cookie_header_cache()
+    set_auth_state("invalid")
+end
+
+local function mark_auth_net_error()
+    set_auth_state("net_error")
+end
+
 --- 用 nav 接口确认登录态（curl，异步）；
 --- cb(ok_login, uname, info, err_reason)（1-3 参旧回调兼容）
 function M.verify(cb)
@@ -847,6 +1036,7 @@ function M.verify(cb)
     local c = parse_cookies(text)
     if not c.SESSDATA or c.SESSDATA == "" then
         account_cache = nil
+        M.auth_state()
         log_info("[bili_auth] verify: no-sessdata keys=" .. list_keys(c))
         if cb then cb(false, nil, nil, "no-sessdata") end
         return false
@@ -854,6 +1044,7 @@ function M.verify(cb)
     local cookie_header = build_cookie_header(c)
     if not cookie_header then
         account_cache = nil
+        M.auth_state()
         log_info("[bili_auth] verify: no-sessdata keys=" .. list_keys(c))
         if cb then cb(false, nil, nil, "no-sessdata") end
         return false
@@ -870,19 +1061,32 @@ function M.verify(cb)
         end
     end
 
+    local cfg_path = M.make_curl_cookie_cfg(cookie_header)
+    local function cleanup_cfg()
+        if cfg_path ~= nil then
+            local p = cfg_path
+            cfg_path = nil
+            M.cleanup_curl_cookie_cfg(p)
+        end
+    end
+    local args = {
+        "curl", "-s", "--compressed", "--max-time", "10",
+        "--noproxy", "*",
+        "-H", "Referer: https://www.bilibili.com/",
+        "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    if cfg_path ~= nil then
+        args[#args + 1] = "-K"
+        args[#args + 1] = cfg_path
+    end
+    args[#args + 1] = "https://api.bilibili.com/x/web-interface/nav"
+
     local pok, handle = pcall(mp.command_native_async, {
         name = "subprocess", playback_only = false,
         capture_stdout = true, capture_stderr = true,
-        args = {
-            "curl", "-s", "--compressed", "--max-time", "10",
-            "--noproxy", "*",
-            "-K", "-",
-            "-H", "Referer: https://www.bilibili.com/",
-            "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "https://api.bilibili.com/x/web-interface/nav",
-        },
-        stdin_data = 'header = "Cookie: ' .. curl_config_escape(cookie_header) .. '"\n',
+        args = args,
     }, function(success, res)
+        cleanup_cfg()
         local body = ""
         local status = nil
         if type(res) == "table" then
@@ -890,27 +1094,33 @@ function M.verify(cb)
             status = tonumber(res.status or res.exit_code)
         end
         if not success then
-            account_cache = nil
+            mark_auth_net_error()
             log_warn("[bili_auth] verify: curl-failed (spawn) keys=" .. list_keys(c))
             finish(false, nil, nil, "curl-failed")
             return
         end
         if status and status ~= 0 then
-            account_cache = nil
+            mark_auth_net_error()
             log_warn("[bili_auth] verify: curl-failed status=" .. tostring(status))
             finish(false, nil, nil, "curl-failed")
             return
         end
         local okp, data = pcall(utils.parse_json, body)
         if not okp or type(data) ~= "table" then
-            account_cache = nil
+            mark_auth_net_error()
             log_warn("[bili_auth] verify: parse-failed body_len=" .. tostring(#body))
             finish(false, nil, nil, "parse-failed")
             return
         end
         local code_num = tonumber(data.code)
         if code_num ~= nil and code_num ~= 0 then
-            account_cache = nil
+            if code_num == -101 then
+                mark_auth_invalid()
+                log_warn("[bili_auth] verify: invalid code=-101")
+                finish(false, nil, nil, "code=-101")
+                return
+            end
+            mark_auth_net_error()
             local reason = "code=" .. tostring(data.code)
             log_warn("[bili_auth] verify: api-error " .. reason)
             finish(false, nil, nil, reason)
@@ -919,27 +1129,36 @@ function M.verify(cb)
         local d = data.data
         local ok_login = type(d) == "table" and d.isLogin == true
         if not ok_login then
-            account_cache = nil
+            mark_auth_invalid()
             log_warn("[bili_auth] verify: not-logged-in")
             finish(false, nil, nil, "not-logged-in")
             return
         end
         local uname = tostring(d.uname or "")
-        local vip_lbl = (type(d.vip_label) == "table" and type(d.vip_label.text) == "string" and d.vip_label.text ~= "")
-            and d.vip_label.text or nil
+        local vip_lbl = nil
+        if type(d.vip_label) == "table" and type(d.vip_label.text) == "string" and d.vip_label.text ~= "" then
+            vip_lbl = d.vip_label.text
+        elseif type(d.vip) == "table" and type(d.vip.label) == "table"
+            and type(d.vip.label.text) == "string" and d.vip.label.text ~= "" then
+            vip_lbl = d.vip.label.text
+        end
+        local is_vip_flag = ((tonumber(d.vipStatus) or 0) == 1)
+            or (type(d.vip) == "table" and (tonumber(d.vip.status) or 0) == 1)
         local info = {
             uname = uname,
             mid = d.mid,
-            vip = (tonumber(d.vipStatus) or 0) == 1,
+            vip = is_vip_flag == true,
             vip_label = vip_lbl,
         }
         account_cache = info
+        set_auth_state("ok")
         log_info("[bili_auth] verify: ok keys=" .. list_keys(c))
         finish(true, uname, info, nil)
     end)
 
     if not pok or not handle then
-        account_cache = nil
+        cleanup_cfg()
+        mark_auth_net_error()
         log_warn("[bili_auth] verify: async spawn-failed")
         finish(false, nil, nil, "curl-failed")
         return false

@@ -585,6 +585,70 @@ local function curl_config_escape(s)
     return v
 end
 
+local curl_cookie_cfg_seq = 500000
+
+local function curl_cookie_cfg_dir()
+    local d = os.getenv("TEMP")
+    if type(d) ~= "string" or d == "" then
+        d = os.getenv("TMP")
+    end
+    if type(d) == "string" and d ~= "" then
+        return d
+    end
+    local ok, p = pcall(mp.command_native, { "expand-path", "~~/cache" })
+    if ok and type(p) == "string" and p ~= "" then
+        return p
+    end
+    return "."
+end
+
+--- 写 curl '-K <path>' 临时配置文件；优先复用 bili_auth 实现，失败时本地兜底
+local function make_curl_cookie_cfg(cookie)
+    if type(cookie) ~= "string" or cookie == "" then
+        return nil
+    end
+    local ok_ba, ba = pcall(require, "services.bili_auth")
+    if ok_ba and type(ba) == "table" and type(ba.make_curl_cookie_cfg) == "function" then
+        local ok_m, p = pcall(ba.make_curl_cookie_cfg, cookie)
+        if ok_m and type(p) == "string" and p ~= "" then
+            return p
+        end
+    end
+    local dir = curl_cookie_cfg_dir()
+    if dir:sub(-1) == "\\" or dir:sub(-1) == "/" then
+        dir = dir:sub(1, -2)
+    end
+    curl_cookie_cfg_seq = curl_cookie_cfg_seq + 1
+    local pid = 0
+    local ok_p, v = pcall(mp.get_property_number, "pid")
+    if ok_p and type(v) == "number" then pid = v end
+    local path = dir .. "\\lg_bili_ck_" .. tostring(pid) .. "_" .. tostring(os.time())
+        .. "_" .. tostring(curl_cookie_cfg_seq) .. ".cfg"
+    local f = io.open(path, "wb")
+    if not f then
+        return nil
+    end
+    local ok_w = f:write('header = "Cookie: ' .. curl_config_escape(cookie) .. '"\n')
+    f:close()
+    if not ok_w then
+        pcall(os.remove, path)
+        return nil
+    end
+    return path
+end
+
+local function cleanup_curl_cookie_cfg(path)
+    if type(path) ~= "string" or path == "" then
+        return
+    end
+    local ok_ba, ba = pcall(require, "services.bili_auth")
+    if ok_ba and type(ba) == "table" and type(ba.cleanup_curl_cookie_cfg) == "function" then
+        pcall(ba.cleanup_curl_cookie_cfg, path)
+        return
+    end
+    pcall(os.remove, path)
+end
+
 --- 异步 curl：cb(body|nil, err|nil)；返回 cancel() 闭包（spawn 失败返回 false）
 local function curl_async(o, cb)
     o = type(o) == "table" and o or {}
@@ -617,20 +681,27 @@ local function curl_async(o, cb)
             end
         end
     end
-    local stdin_data = nil
-    if type(cookie) == "string" and cookie ~= "" then
+    local cfg_path = make_curl_cookie_cfg(cookie)
+    if cfg_path ~= nil then
         args[#args + 1] = "-K"
-        args[#args + 1] = "-"
-        stdin_data = 'header = "Cookie: ' .. curl_config_escape(cookie) .. '"\n'
+        args[#args + 1] = cfg_path
     end
     args[#args + 1] = o.url
 
     local finished = false
     local handle = nil
     local timer = nil
+    local function cleanup_cfg()
+        if cfg_path ~= nil then
+            local p = cfg_path
+            cfg_path = nil
+            cleanup_curl_cookie_cfg(p)
+        end
+    end
     local function finish(body, err)
         if finished then return end
         finished = true
+        cleanup_cfg()
         if timer then
             pcall(function() timer:kill() end)
             timer = nil
@@ -643,10 +714,8 @@ local function curl_async(o, cb)
         capture_stdout = true, capture_stderr = true,
         args = args,
     }
-    if stdin_data ~= nil then
-        cmd.stdin_data = stdin_data
-    end
     local ok, h = pcall(mp.command_native_async, cmd, function(success, res)
+        cleanup_cfg()
         if finished then return end
         handle = nil
         local r = type(res) == "table" and res or {}
@@ -668,10 +737,12 @@ local function curl_async(o, cb)
         end
     end)
     if not ok or not h then
+        cleanup_cfg()
         cb(nil, "spawn-failed")
         return false
     end
     if finished then
+        cleanup_cfg()
         return function() end
     end
     handle = h
@@ -684,12 +755,16 @@ local function curl_async(o, cb)
                 handle = nil
                 pcall(mp.abort_async_command, h0)
             end
+            cleanup_cfg()
             finish(nil, "timeout")
         end)
         if ok_t and t then timer = t end
     end
     return function()
-        if finished then return end
+        if finished then
+            cleanup_cfg()
+            return
+        end
         finished = true
         if timer then
             pcall(function() timer:kill() end)
@@ -700,6 +775,7 @@ local function curl_async(o, cb)
             handle = nil
             pcall(mp.abort_async_command, h0)
         end
+        cleanup_cfg()
     end
 end
 
