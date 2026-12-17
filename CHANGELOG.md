@@ -4,6 +4,15 @@ All notable changes to LiquidGlass-MPV are recorded in this file.
 
 The project follows semantic versioning for Git tags (`vMAJOR.MINOR.PATCH`).
 
+## [1.0.4] - 2026-12-18
+
+### Changed
+
+- Playback UI now automatically hides after `ui_autohide_sec` seconds of mouse
+  stillness while a video is paused (matching active playback behavior);
+  pausing still surfaces the UI briefly for feedback, and moving the mouse
+  immediately restores it.
+
 ## [1.0.3] - 2026-12-17
 
 ### Added

@@ -5042,11 +5042,10 @@ end)
 -- ------------------------------------------------------------------------------
 
 local function update_animation_targets(now)
-    -- Auto-hide UI after 1.8s (configurable) of mouse stillness during active video playback
+    -- Auto-hide UI after 1.8s (configurable) of mouse stillness during video playback (including paused)
     local hovered = state.mouse_in_window and hit:find(state.mx, state.my) or nil
     local keep_ui = state.idle
         or state.is_audio_only
-        or state.pause
         or state.drawer_open
         or state.menu_open
         or state.mouse_down
